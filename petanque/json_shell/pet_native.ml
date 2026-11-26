@@ -694,6 +694,123 @@ let locate_context_line () =
           if !op_ref = None && T.Id.get op.line = line_key then op_ref := Some op);
       Option.map (fun op -> (line_key, line_state, op)) !op_ref
 
+(* —— NN01 冷定位（rmcp-24 §7，须在 with_tables 内调用）——
+   无任何 BeginLine 线时：用绑定的 file/relative_file + 已封存 B.source 字节 +
+   当前环境建立受限初始化根；Root 初始化成功 ⇒ LocatedRoot（根状态真实存在），
+   其它目标未到 ⇒ PrefixRequired（Manager 沿原预算推进）；初始化失败 ⇒
+   LocateInitFailed。绝不伪造 Located/前缀。 *)
+
+(* RelPath 合法性：拒绝绝对路径与 "." / ".." / 空分量（无双解码由 file URI
+   构造侧保证——LUri 解析失败同样拒绝）。 *)
+let safe_relative_file path =
+  path <> ""
+  && not (String.length path >= 1 && (path.[0] = '/' || path.[0] = '\\'))
+  && let parts = String.split_on_char '/' path in
+     List.for_all
+       (fun part ->
+          part <> "" && part <> "." && part <> ".."
+          && not (String.contains part '\\'))
+       parts
+
+(* 冷 context 造线 id：唯一化（撞名即递增后缀）。 *)
+let mint_cold_line context_id =
+  let base = Format.asprintf "line-%s" (T.Id.get context_id) in
+  let rec free suffix =
+    let candidate =
+      if suffix = 0 then base
+      else Format.asprintf "%s-%d" base suffix in
+    if Registry.find_line (id candidate) = None then candidate
+    else free (suffix + 1)
+  in
+  free 0
+
+let cold_locate header binding request file relative_file target =
+  let reject code = T.make_protocol_error header code T.not_admitted T.fact_unknown in
+  (* 环境关联：binding.environment 与本操作预算登记的环境一致（entry_uses_budget
+     已核 binding↔budget；此处显式复核，失败即「文件或环境关联失败拒绝」）。 *)
+  let env_ok =
+    match Registry.find_budget (T.op_binding_budget binding) with
+    | None -> false
+    | Some budget ->
+        let source, environment = T.budget_source_environment budget in
+        ignore source;
+        T.Id.get environment = T.Id.get (T.op_binding_line_owner binding |> fun (_, _, env) -> env)
+  in
+  (* 源材料：解析已上传封存的 B.source 字节，不另读 .v。 *)
+  let source_ok = Registry.source_bytes (T.op_binding_source binding) <> None in
+  if not env_ok || not source_ok then reject T.invalid_input
+  else if not (safe_relative_file relative_file) then
+    (* 绝对路径 / 非法分量：拒绝。 *)
+    reject T.invalid_input
+  else
+    (* 文件绑定：同 file Id 异路径不重新定位到另一文件。 *)
+    match Registry.bind_file file relative_file with
+    | `Conflict -> reject T.invalid_input
+    | `Ok -> (
+        (* 受信工作区根 + relative_file ⇒ 真实 file URI（LUri 解析失败拒绝）。 *)
+        match Shell.workspace_dir () with
+        | None -> reject T.invalid_input
+        | Some root_dir -> (
+            let trimmed =
+              if String.length root_dir > 0
+                 && root_dir.[String.length root_dir - 1] = '/' then
+                String.sub root_dir 0 (String.length root_dir - 1)
+              else root_dir in
+            let uri_string = Format.asprintf "%s/%s" trimmed relative_file in
+            match
+              Lang.LUri.of_string ("file://" ^ uri_string)
+              |> Lang.LUri.File.of_uri
+            with
+            | Error _ -> reject T.invalid_input
+            | Ok uri -> (
+                (* 受限初始化根：用当前环境建 doc（create 应用 workspace
+                   initialization；失败落在 completed=Failed）。 *)
+                let raw = Option.get (Registry.source_bytes (T.op_binding_source binding)) in
+                let doc = Shell.make_doc ~token:(Coq.Limits.create_atomic ()) ~uri ~raw in
+                match doc.Fleche.Doc.completed with
+                | Fleche.Doc.Completion.Failed _ ->
+                    (* C-DOC Failed：初始化失败终态，不冒充可定位。 *)
+                    let context_id, _, _ = T.op_binding_line_owner binding in
+                    let line_key = mint_cold_line context_id in
+                    let line_id = id line_key in
+                    let aux =
+                      T.make_locator_terminal binding ~line:line_id
+                        ~node:(line_root line_key) ~revision:(uint 0L)
+                        ~cursor:(uint 0L) T.LocateInitFailed
+                    in
+                    let operation = make_aux_operation binding line_id in
+                    operation.aux <- Some aux;
+                    Registry.highest_seen := T.U.get (T.op_seq binding);
+                    Registry.register_operation binding operation;
+                    T.locator_reply header aux
+                | _ ->
+                    (* 初始化根真实可用：登记唯一 context/line（frontier=root，
+                       revision=0）；Root ⇒ LocatedRoot（根状态真实存在）；
+                       其它目标未到 ⇒ NeedsPrefix（最近有效前驱=root，无边界事实）。 *)
+                    let context_id, _, _ = T.op_binding_line_owner binding in
+                    let line_key = mint_cold_line context_id in
+                    let line_id = id line_key in
+                    let root_node = line_root line_key in
+                    Registry.register_line line_id ~revision:0L ~frontier:root_node
+                      ~frontier_state:None ~group:None ~kind:Registry.Mainline;
+                    let outcome =
+                      match target with
+                      | T.Root -> T.LocatedRoot
+                      | target_rest -> T.PrefixRequired (target_rest, None)
+                    in
+                    let aux =
+                      T.make_locator_terminal binding ~line:line_id ~node:root_node
+                        ~revision:(uint 0L) ~cursor:(uint 0L) outcome
+                    in
+                    let operation = make_aux_operation binding line_id in
+                    operation.aux <- Some aux;
+                    operation.doc <- Some doc;
+                    operation.cursor <- 0L;
+                    operation.parent <- root_node;
+                    Registry.highest_seen := T.U.get (T.op_seq binding);
+                    Registry.register_operation binding operation;
+                    T.locator_reply header aux)))
+
 (* doc 内定位覆盖某 UTF-16 位置且已真实执行的节点（只判「已执行到目标位置」，
    不再借用目标节点的区间——定位边界的入口恒为当前前沿）。 *)
 let range_covers (r : Lang.Range.t) line character =
@@ -885,7 +1002,7 @@ let step_reply ~request request_view =
   (* 以下分支本 item 后续块接线；当前按 spec §0 拒绝口径占位，不伪造成功。 *)
   | T.LocateContextRequest (header, args) ->
       (* spec §1.1 内联最小真实：单实例单 context，在当前主线 doc 上定位。 *)
-      let binding, _file, _relative_file, target, logical_target, lineage, expected_context =
+      let binding, file, relative_file, target, logical_target, lineage, expected_context =
         T.locate_fields args in
       (* context 版本由 Pet_source_sync 独立记账（变化同步 +1，与线版本无关）；其锁序
          为 Sync 锁 → Registry 锁，须在进入 Registry 锁前读取（审核 9：拿线版本核
@@ -904,10 +1021,21 @@ let step_reply ~request request_view =
               (match admit_new header binding request with
                | `Rejected reply -> reply
                | `Admitted ->
+                   (* rmcp-24 §7 请求级不变量（冷/热路径同守）：RelPath 合法 +
+                      文件绑定（同 file Id 异路径不重新定位）。 *)
+                   if not (safe_relative_file relative_file) then
+                     reject T.invalid_input
+                   else
+                     match Registry.bind_file file relative_file with
+                     | `Conflict -> reject T.invalid_input
+                     | `Ok ->
                    (match locate_context_line () with
                     | None ->
-                        (* 无 BeginLine 建立的线：定位输入不齐，诚实拒绝。 *)
-                        reject T.invalid_input
+                        (* NN01 冷定位（rmcp-24 §7）：无任何 BeginLine 线时不再拒绝，
+                           而是用绑定的 file/relative_file + 已封存 B.source 字节 +
+                           当前环境建立受限初始化根；未到目标返回 NeedsPrefix，
+                           之后由 Manager 沿原预算推进（D01/PS05）。 *)
+                        cold_locate header binding request file relative_file target
                     | Some (line_key, line_state, context_op) ->
                         let context_id =
                           match T.op_binding_line_owner context_op.binding with

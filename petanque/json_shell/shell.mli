@@ -59,6 +59,9 @@ val env_snapshot : unit -> Fleche.Doc.Env.t option
 val install_env : Fleche.Doc.Env.t -> unit
 val readback_env : unit -> Fleche.Doc.Env.t option
 
+(** NN01 冷定位（rmcp-24 §7）：ND01 启动登记的受信工作区根目录。 *)
+val workspace_dir : unit -> string option
+
 val build_doc :
   target:Target.t -> token:Coq.Limits.Token.t -> uri:Lang.LUri.File.t -> Fleche.Doc.t Agent.R.t
 

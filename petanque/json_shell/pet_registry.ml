@@ -82,10 +82,24 @@ let operations : (T.op_binding * operation) list ref = ref []
 let input_quota = ref 0L
 let input_reserved = ref 0L
 
+(* NN01 文件绑定（rmcp-24 §7）：file Id → 首次绑定的 relative_file；
+   同 ID 异路径不重新定位（须在 with_tables 内调用）。 *)
+let file_bindings : (string, string) Hashtbl.t = Hashtbl.create 7
+
+let bind_file file_id relative_file =
+  let key = T.Id.get file_id in
+  match Hashtbl.find_opt file_bindings key with
+  | Some bound ->
+      if String.equal bound relative_file then `Ok else `Conflict
+  | None ->
+      Hashtbl.add file_bindings key relative_file;
+      `Ok
+
 let init () =
   Hashtbl.reset sources;
   Hashtbl.reset budgets;
   Hashtbl.reset lines;
+  Hashtbl.reset file_bindings;
   operations := [];
   highest_seen := 0L;
   retired_through := 0L;

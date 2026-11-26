@@ -63,11 +63,19 @@ end
 
 let documents : (string, Fleche.Doc.t) Hashtbl.t = Hashtbl.create 17
 
+(* NN01 冷定位用：ND01 启动时登记的受信工作区根（物理目录字符串）。 *)
+let workspace_dir_ref : string option ref = ref None
+
+let workspace_dir () = !workspace_dir_ref
+
 let set_workspace ~token ~debug ~root =
   let init = Option.get !init_st in
   let open Coq.Compat.Result.O in
   let+ env_ = setup_workspace ~token ~init ~debug ~root in
   Hashtbl.clear documents;
+  (* NN01（rmcp-24 §7）：受信工作区根目录，供冷定位与 relative_file 组合
+     构造真实 file URI；由 set_roots/init 唯一写入。 *)
+  workspace_dir_ref := Some (Lang.LUri.File.to_string_file root);
   env := Some env_
 
 (* likely duplicated somewhere else *)
