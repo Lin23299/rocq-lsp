@@ -1,0 +1,13 @@
+;; NN01 冷定位回归（rmcp-24 §7/§8）：驱动真实 pet_native.exe 的 socketpair 探针。
+;; 入 @petanque/json_shell/runtest（与 U3 构建验收同一入口），不新增外部依赖：
+;; ccv_protocol 已是 pet_native.exe 的既有依赖。
+
+(executable
+ (name cold_locate_probe)
+ (modules cold_locate_probe)
+ (libraries ccv_protocol unix))
+
+(rule
+ (alias runtest)
+ (action
+  (run %{exe:cold_locate_probe.exe} %{exe:../pet_native.exe} .)))
