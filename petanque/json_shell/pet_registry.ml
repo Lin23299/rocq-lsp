@@ -90,6 +90,9 @@ let file_bindings : (string, string) Hashtbl.t = Hashtbl.create 7
 let cold_contexts : (string, unit) Hashtbl.t = Hashtbl.create 7
 let theorem_prefixes : (string, string * T.Id.t * T.Id.t) Hashtbl.t = Hashtbl.create 7
 let consumed_spans : (string, T.Id.t * int64 * int64) Hashtbl.t = Hashtbl.create 7
+(* 只索引原操作及字节位置，不在索引中额外保活 doc/state。 *)
+let step_nodes : (string, T.op_binding * int64 * int64) Hashtbl.t = Hashtbl.create 17
+let root_nodes : (string, T.Id.t) Hashtbl.t = Hashtbl.create 7
 let seed_cold_context context = Hashtbl.replace cold_contexts (T.Id.get context) ()
 let initial_context_revision context ~line_revision =
   if Hashtbl.mem cold_contexts (T.Id.get context) then 1L else line_revision
@@ -111,6 +114,7 @@ let init () =
   Hashtbl.reset cold_contexts;
   Hashtbl.reset theorem_prefixes;
   Hashtbl.reset consumed_spans;
+  Hashtbl.reset step_nodes; Hashtbl.reset root_nodes;
   operations := [];
   highest_seen := 0L;
   retired_through := 0L;
@@ -129,10 +133,13 @@ let iter_operations f = List.iter (fun (_, operation) -> f operation) !operation
 (* 真实删除（item 5：scope Closed 时删除该 scope 名下的操作/线；调用方负责先排空
    借用并保共享 context 的他人引用）。须在 with_tables 内调用。 *)
 let remove_operation binding =
+  Hashtbl.filter_map_inplace (fun _ ((b,_,_) as data) -> if T.op_binding_equal b binding then None else Some data) step_nodes;
   operations :=
     List.filter (fun (known, _) -> not (T.op_binding_equal known binding)) !operations
 
-let remove_line line_id = Hashtbl.remove lines (T.Id.get line_id)
+let remove_line line_id =
+  Hashtbl.filter_map_inplace (fun _ line -> if line = line_id then None else Some line) root_nodes;
+  Hashtbl.remove lines (T.Id.get line_id)
 
 (* 控制通道按操作 id 查找（ReadControl/RequestCancel 只带 id）。 *)
 let find_operation_by_id operation_id =
@@ -144,6 +151,7 @@ let find_operation_by_id operation_id =
 
 (* 线表（须在 with_tables 内调用）。 *)
 let register_line line_id ~revision ~frontier ~frontier_state ~group ~kind =
+  (match kind,frontier_state with Mainline,None -> Hashtbl.replace root_nodes (T.Id.get frontier) line_id | _ -> ());
   Hashtbl.replace lines (T.Id.get line_id)
     { revision; frontier; frontier_state; group; kind }
 

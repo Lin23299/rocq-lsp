@@ -45,47 +45,31 @@ let fresh_uri () =
     (Format.asprintf "file:///tmp/ccv_query_%d_%d.v" (Unix.getpid ()) !uri_counter)
   |> Lang.LUri.File.of_uri |> get
 
-(* 账本节点 id：root-<line> ⇒ root；node-<line>-<n> ⇒ 第 n 个节点（n ≥ 1，纯数字、
-   无前导零；line id 自身可含 '-'，故取最右侧分隔）。 *)
-let parse_node node =
-  let s = T.Id.get node in
-  let n = String.length s in
-  let has_prefix p =
-    let l = String.length p in
-    n > l && String.sub s 0 l = p
-  in
-  let index k =
-    String.length k > 0 && String.for_all (fun c -> c >= '0' && c <= '9') k
-    && (String.length k = 1 || k.[0] <> '0')
-    && int_of_string k >= 1
-  in
-  if has_prefix "root-" then Some (String.sub s 5 (n - 5), 0)
-  else if has_prefix "node-" then
-    let body = String.sub s 5 (n - 5) in
-    (match String.rindex_opt body '-' with
-     | Some i when i > 0 ->
-         let line = String.sub body 0 i in
-         let k = String.sub body (i + 1) (String.length body - i - 1) in
-         if index k then Some (line, int_of_string k) else None
-     | _ -> None)
-  else None
+(* 查询不解释 opaque 节点名：以真正产出步骤的操作定位其 doc，绝不跨脚本借用同名次序。 *)
+let owner_of_node node =
+  match Hashtbl.find_opt Registry.step_nodes (T.Id.get node) with
+  | Some (binding, seq, stop) ->
+      (match Registry.find_operation binding with
+       | Some op when seq <= op.acked_through && op.source = T.op_binding_source binding -> Some (op,Some stop)
+       | _ -> None)
+  | None ->
+      (match Hashtbl.find_opt Registry.root_nodes (T.Id.get node) with
+       | None -> None
+       | Some line -> let holder = ref None in
+           Registry.iter_operations (fun op -> if op.line = line then holder := Some (op,None)); !holder)
 
 (* 主线 doc 持有者：第一条 Mainline 线上最早登记的操作（迭代新→旧，取最后命中）。
    探索线本批无独立执行栈（spec §1.1）⇒ 其节点不可解析。 *)
 let resolve_anchor ~node =
-  match parse_node node with
+  match owner_of_node node with
   | None -> Error T.invalid_input
-  | Some (line_key, k) ->
+  | Some (context_op, end_offset) ->
+      let line_key = T.Id.get context_op.line in
       (match Registry.find_line (id_value line_key) with
        | None -> Error T.invalid_input
        | Some line when line.kind <> Registry.Mainline -> Error T.invalid_input
        | Some _ ->
-           let holder = ref None in
-           Registry.iter_operations (fun op ->
-               if T.Id.get op.line = line_key then holder := Some op);
-           (match !holder with
-            | None -> Error T.invalid_input
-            | Some context_op ->
+
                 let doc_result =
                   match context_op.doc with
                   | Some doc -> Ok doc
@@ -103,7 +87,7 @@ let resolve_anchor ~node =
                 (match doc_result with
                  | Error code -> Error code
                  | Ok doc ->
-                     if k = 0 then
+                      if end_offset = None then
                        Ok { doc; state = doc.Fleche.Doc.root; context_op; line_key }
                      else
                        let executed =
@@ -112,7 +96,7 @@ let resolve_anchor ~node =
                               Fleche.Doc.Node.ast n <> None)
                            doc.Fleche.Doc.nodes
                        in
-                       (match List.nth_opt executed (k - 1) with
+                        (match List.find_opt (fun n -> Some (Int64.of_int (Fleche.Doc.Node.range n).end_.offset) = end_offset) executed with
                         | None -> Error T.invalid_input
                         | Some target
                           when List.exists Lang.Diagnostic.is_error
@@ -122,7 +106,7 @@ let resolve_anchor ~node =
                         | Some target ->
                             Ok
                               { doc; state = Fleche.Doc.Node.state target;
-                                context_op; line_key }))))
+                                 context_op; line_key })))
 
 (* 命令源字节范围：sealed 源、0 ≤ start < stop ≤ len、两端 UTF-8 字符边界。 *)
 let utf8_boundary text i =
