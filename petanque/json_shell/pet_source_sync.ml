@@ -47,6 +47,25 @@ let boot_ref : T.native_boot_binding option ref = ref None
 let contexts : (string, context_state) Hashtbl.t = Hashtbl.create 7
 let spools : (string, spool) Hashtbl.t = Hashtbl.create 7
 
+(* C4.1：一次 NN03 只登记一份字节前缀（rmcp-27）。键是
+   (new_source, old_source)，与 CheckpointAliasFact 的
+   (source, ancestor_source) 同粒度；不登记节点身份，节点凭据归 checkpoint
+   boundary/node table。模块锁内访问。 *)
+type source_alias = {
+  alias_unchanged_prefix_end : int64;
+  alias_publication : T.Id.t;
+}
+let aliases : (string, source_alias) Hashtbl.t = Hashtbl.create 7
+let alias_key source ancestor = T.Id.get source ^ "\000" ^ T.Id.get ancestor
+(* 调用方须持模块锁；同键异内容保留首条，不覆盖（单 writer 下不应发生）。 *)
+let remember_alias_locked ~source ~ancestor ~(prefix_end : int64) ~publication =
+  if T.Id.get source <> T.Id.get ancestor && Int64.compare prefix_end 0L > 0 then begin
+    let key = alias_key source ancestor in
+    match Hashtbl.find_opt aliases key with
+    | None -> Hashtbl.add aliases key { alias_unchanged_prefix_end = prefix_end; alias_publication = publication }
+    | Some _ -> ()
+  end
+
 (* 该操作名下未 release 的 line_updates spool 数（item 5 EndScope 借用枚举用；
    本模块锁内）。 *)
 let unreleased_views ~operation =
@@ -79,7 +98,15 @@ let uri_counter = ref 0
 let init ~boot =
   boot_ref := Some boot;
   Hashtbl.reset contexts;
-  Hashtbl.reset spools
+  Hashtbl.reset spools;
+  Hashtbl.reset aliases
+
+(* C4.2/NC02 读取入口：键与 CheckpointAliasFact 同粒度；返回 None 表示无 alias。 *)
+let alias_of ~source ~ancestor =
+  Mutex.lock lock;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock lock)
+    (fun () -> Hashtbl.find_opt aliases (alias_key source ancestor))
 
 let fresh_uri () =
   incr uri_counter;
@@ -149,6 +176,7 @@ type snapshot = {
   context_op : Registry.operation;         (* 主线操作(doc 持有者) *)
   old_raw : string;
   new_raw : string;
+  publication : T.Id.t;
   budget : T.native_budget;
 }
 
@@ -251,7 +279,8 @@ let build_materials header binding (snap : snapshot) ~old_source ~new_source =
         get
           (T.make_native_line_update_document ~boot ~binding ~context:snap.context
              ~old_source ~new_source ~before_context_revision:(uint snap.ctx_rev)
-             ~after_context_revision:(uint after_ctx_rev) changes)
+             ~after_context_revision:(uint after_ctx_rev)
+             ~unchanged_prefix_end:(uint (Int64.of_int result.prefix_end)) changes)
       in
       let doc_bytes =
         get (T.encode_native_line_update_document S.message_limits document)
@@ -301,7 +330,7 @@ let build_materials header binding (snap : snapshot) ~old_source ~new_source =
 (* —— prepare 主入口(spec §2 六步；自取模块锁, 锁序 模块锁→Registry 锁)—— *)
 
 let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_source
-    ~new_source ~publication:_ =
+    ~new_source ~publication =
   Mutex.lock lock;
   Fun.protect
     ~finally:(fun () -> Mutex.unlock lock)
@@ -385,7 +414,7 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                                            { context; ctx_key;
                                              ctx_rev = ctx_state.revision; line_key;
                                              line_rev; line_frontier; lines; sync_op;
-                                             context_op; old_raw; new_raw; budget }
+                                             context_op; old_raw; new_raw; publication; budget }
                                          in
                                          (* 步骤 7：RETIRING 未决语义——context 有
                                             pending/执行中 ⇒ 不发终态, 同 binding
@@ -508,6 +537,8 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                      in
                      snap.sync_op.aux <- Some aux;
                      snap.sync_op.state <- Registry.TerminalState;
+                     remember_alias_locked ~source:new_source ~ancestor:old_source
+                       ~prefix_end:(Int64.of_int mat.prefix_end) ~publication:snap.publication;
                      T.locator_reply header aux
                    end))))
 

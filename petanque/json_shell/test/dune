@@ -11,3 +11,13 @@
  (alias runtest)
  (action
   (run %{exe:cold_locate_probe.exe} %{exe:../pet_native.exe} .)))
+
+(executable
+ (name source_sync_prefix_probe)
+ (modules source_sync_prefix_probe)
+ (libraries ccv_protocol petanque_shell pet_native_support yojson unix))
+
+(rule
+ (alias c4-prefix-probe)
+ (action
+  (run %{exe:source_sync_prefix_probe.exe})))
