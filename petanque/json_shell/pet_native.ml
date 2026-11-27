@@ -656,6 +656,31 @@ let theorem_at_cursor doc name cursor =
       && not (List.exists Lang.Diagnostic.is_error (Fleche.Doc.Node.diags node))
   | None -> false
 
+(* 只解析生成器的两个占位命令；不解释 Admitted，不访问后继声明。
+   有限输入、两次解析，超期/不完整 token/其它 AST 均不授予替换权。 *)
+let placeholder_end ~budget ~st raw offset =
+  let remaining = String.length raw - offset in
+  let length = min remaining 4096 in
+  let pa = Coq.Parsing.Parsable.make (Coq.Parsing.Stream.of_string (String.sub raw offset length)) in
+  let token = Coq.Limits.create_atomic () in
+  let next () =
+    if Registry.deadline_expired budget `Execution then None else
+    match (Coq.Parsing.parse ~token ~st pa).Coq.Protect.E.r with
+    | Coq.Protect.R.Completed (Ok (Some ast)) when not (Registry.deadline_expired budget `Execution) ->
+      let v = (Coq.Ast.to_coq ast).CAst.v in
+      (match Coq.Ast.loc ast with
+       | Some loc when v.Vernacexpr.control = [] && v.attrs = [] && loc.Loc.bp >= 0 && loc.ep > loc.bp
+           && loc.ep <= length && (length = remaining || loc.ep < length) -> Some (v.expr, loc)
+       | _ -> None)
+    | _ -> None in
+  match next () with
+  | Some (Vernacexpr.VernacSynPure (VernacProof (None,None)), first) ->
+    (match next () with
+     | Some (Vernacexpr.VernacSynPure (VernacEndProof Admitted), last) when last.bp >= first.ep ->
+       Some (uint (Int64.of_int (offset + last.ep)))
+     | _ -> None)
+  | _ -> None
+
 let pull header (op : Registry.operation) =
   (* 上一步已 ACK 才能再次 pull。声明的真实节点成为当前前沿时，返回目标回执，不再执行 Proof/Qed。 *)
   match with_tables (fun () ->
@@ -1152,7 +1177,7 @@ let step_reply ~request request_view =
                               | None -> (cursor_int, cursor_int) in
                              (* 只认已定位的目标声明与封存原文；后缀即使未被执行，
                                 也不能把已有证明、注释或其它命令当成空槽。 *)
-                             let insert_at_end = match target, Registry.source_bytes context_op.source with
+                             let replace_end = match target, Registry.source_bytes context_op.source with
                                | T.Theorem name, Some raw when start < stop && stop <= String.length raw
                                    && T.op_binding_line_owner binding = T.op_binding_line_owner context_op.binding
                                    && T.Id.get (T.op_binding_source binding) = T.Id.get context_op.source
@@ -1160,9 +1185,14 @@ let step_reply ~request request_view =
                                    && theorem_at_cursor doc (T.Text.get name) context_op.cursor ->
                                    let rec blank i = i = String.length raw ||
                                      (match raw.[i] with ' ' | '\n' | '\t' | '\r' -> blank (i+1) | _ -> false) in
-                                   blank stop
-                               | _ -> false in
-                             T.make_entry_boundary ~insert_at_end header binding ~target:logical_target
+                                   (match Registry.find_budget (T.op_binding_budget binding),
+                                          Lang.Compat.String.Map.find_opt (T.Text.get name) doc.Fleche.Doc.toc with
+                                    | Some budget, Some node when not (Registry.deadline_expired budget `Execution) ->
+                                       if blank stop then Some (uint context_op.cursor)
+                                       else placeholder_end ~budget ~st:node.state raw stop
+                                    | _ -> None)
+                               | _ -> None in
+                             T.make_entry_boundary ?replace_end header binding ~target:logical_target
                               ~node:line_state.frontier
                               ~command_start:(uint (Int64.of_int start))
                               ~command_end:(uint (Int64.of_int stop))
