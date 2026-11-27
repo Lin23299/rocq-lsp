@@ -484,7 +484,8 @@ let rec view_loop fd =
   view_loop fd
 
 let node_id (operation : Registry.operation) step_seq =
-  id (Format.asprintf "node-%s-%Ld" (T.Id.get operation.line) step_seq)
+  (* step_seq 在每个新操作从 1 起。实例内操作序号唯一；同线续接的第一步不能重用父节点。 *)
+  id (Format.asprintf "node-%Ld-%Ld" (T.U.get (T.op_seq operation.binding)) step_seq)
 
 let status header (op : Registry.operation) =
   (* aux 终态（locate/fork/refresh 等）用 checkpoint_status 形状回报；普通步进操作
