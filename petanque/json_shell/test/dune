@@ -5,7 +5,7 @@
 (executable
  (name cold_locate_probe)
  (modules cold_locate_probe)
- (libraries ccv_protocol unix))
+ (libraries ccv_protocol yojson unix))
 
 (rule
  (alias runtest)
@@ -30,4 +30,6 @@
 (rule
  (alias c4-commit-probe)
  (action
-  (run %{exe:source_sync_commit_probe.exe})))
+   (progn
+    (run %{exe:source_sync_commit_probe.exe})
+    (run %{exe:cold_locate_probe.exe} %{exe:../pet_native.exe} . --sync))))
