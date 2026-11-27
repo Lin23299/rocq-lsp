@@ -1,8 +1,6 @@
 module SM = Lang.Compat.String.Map
 
-let init_coq ~debug ~record_comments =
-  let load_module = Dynlink.loadfile in
-  let load_plugin = Coq.Loader.plugin_handler None in
+let init_coq ~load_module ~load_plugin ~debug ~record_comments =
   let vm, warnings = (true, None) in
   Coq.Init.(
     coq_init { debug; record_comments; load_module; load_plugin; vm; warnings })
@@ -168,8 +166,8 @@ let make_doc_at ~uri ~raw ~root =
    完成态落成 Stopped——判据 = check 后 token 已被 set 且无新执行节点/错误诊断。
    stage 区分：解析中断走 EOF 分支会留下一个 ast=None、无诊断、区间不越过
    cursor 的空节点 ⇒ `Parse；无法区分时归 `Execute（保守面：两侧恢复路径相同）。
-   `Step 带所执行节点的真实 state（步后前沿状态；续接 / fork 以此为执行起点）。 *)
-let step_doc ~token ~(doc : Fleche.Doc.t) ~cursor =
+   `Step 带实际执行节点，供 checkpoint 记录同一对象，不按偏移事后猜测。 *)
+let step_doc_with_node ~token ~(doc : Fleche.Doc.t) ~cursor =
   let p = last_point doc in
   let target = Fleche.Doc.Target.Position (p.line, p.character + 1) in
   let doc = Fleche.Doc.check ~io ~token ~target ~doc () in
@@ -188,11 +186,20 @@ let step_doc ~token ~(doc : Fleche.Doc.t) ~cursor =
         `Error (if Stdlib.Option.is_none n.ast then `Parse else `Execute)
     | _, Failed _ | _, WorkspaceUpdated _ -> `Unknown
     | Some n, _ when Stdlib.Option.is_some n.ast ->
-        `Step (n.range.end_.offset, Fleche.Doc.Node.state n)
+        `Step (n.range.end_.offset, n)
     | None, Yes _ -> `Eof
     | None, Stopped _ when Coq.Limits.Token.is_set token -> `Interrupted (interrupted_stage ())
     | _ -> `Unknown in
   doc, outcome
+
+let step_doc ~token ~doc ~cursor =
+  let doc, outcome = step_doc_with_node ~token ~doc ~cursor in
+  doc, (match outcome with
+    | `Step (stop, node) -> `Step (stop, Fleche.Doc.Node.state node)
+    | `Eof -> `Eof
+    | `Error stage -> `Error stage
+    | `Unknown -> `Unknown
+    | `Interrupted stage -> `Interrupted stage)
 
 (* —— CCV 中断/环境三件套（spec §1.2/§2）—— *)
 
@@ -296,10 +303,14 @@ let set_roots ~token ~debug ~roots =
   let* root = uri_of_path root in
   set_workspace ~token ~debug ~root
 
-let init_agent ~token ~debug ~record_comments ~roots =
-  init_st := Some (init_coq ~debug ~record_comments);
+let init_agent_with_loaders ~load_module ~load_plugin ~token ~debug ~record_comments ~roots =
+  init_st := Some (init_coq ~load_module ~load_plugin ~debug ~record_comments);
   Fleche.Io.CallBack.set io;
   set_roots ~token ~debug ~roots
+
+let init_agent ~token ~debug ~record_comments ~roots =
+  init_agent_with_loaders ~load_module:Dynlink.loadfile
+    ~load_plugin:(Coq.Loader.plugin_handler None) ~token ~debug ~record_comments ~roots
 
 let toc_to_info (name, node) =
   let open Coq.Compat.Option.O in

@@ -13,22 +13,12 @@
       真实清理后 BlobReleased。release 帧不携带完整 transfer（只有
       transfer/operation id），预算配对以 spool 记账的 operation 为准
       （驱动侧 checkpoint_transfer 已核过预算矩阵）。
-    - ordinary 通道 run_request（CheckpointRequest 五分支）：observe/
-      export_collect/export_encode 本批未接真实材料 ⇒ make_checkpoint_error
-      （CpValidate/CpCollect, started:false）存 aux，不假成功；import ⇒
-      材料齐 + arena.prepare 全过 ⇒ make_checkpoint_terminal
-      (ImportedArtifact (args, mapping))，缺/反序列化败 ⇒ CpDecode、
-      校验败 ⇒ CpValidate（均 started:true）；activate ⇒ permit 与 arena/
-      导入终态核对（cache=Prepared、permit.import_operation=导入终态
-      operation、import_receipt_key=ca_import_receipt、instance/epochs 与
-      header（=boot）一致、binding_revision>0、导入 op 序号早于本操作）
-      ⇒ phase=Activated ⇒ ActivatedArtifact (args, group)（group 取 arena
-      记的导入组）；不符 ⇒ CpActivate started:true。幂等：同 binding 已有
-      aux 重放原事实。准入：admit（序号/退役/预算登记/entry_uses_budget/
+    - ordinary 通道 run_request：完整材料生产者未接通的分支只产生错误 aux；
+      arena 的结构校验及空 map 不等于状态恢复，不能发布 imported/activated。
+      幂等：同 binding 已有 aux 重放原事实。准入：admit（序号/退役/预算登记/entry_uses_budget/
       budget_for_checkpoint_entry）+ checkpoint_budget_binding 与 args 的
       control/attempt 核对。
-    不承诺的事：本批导入映射行留空（digest/bytes 取实际派生的 map 字节）——
-    真实 map 由后续 owner 输入；观察/导出不产出真实制品；环境占用/隔离
+    不承诺的事：本地观察和单脚本状态包不是协议制品；环境占用/隔离
     （require_new_work/quarantine）是驱动侧状态，Pet 侧无从核对，不伪造。 *)
 
 module T = Ccv_protocol.Types
@@ -319,7 +309,7 @@ let view_control_attempt (view : T.checkpoint_request_view) :
 
 (* 预算配对：checkpoint_budget_binding 的 (control, attempt, metadata, bundle,
    root_count) 与 args 的 control/attempt 一致（entry_uses_budget 已核
-   purpose 配对，此处显式再核一次并取出材料上界）。 *)
+   purpose 配对，此处显式再核一次）。 *)
 let budget_pairing_ok budget view =
   match T.checkpoint_budget_binding budget with
   | None -> false
@@ -330,11 +320,6 @@ let budget_pairing_ok budget view =
           | Some value -> T.Id.get attempt = T.Id.get value
           | None -> true))
 
-let metadata_cap_of budget =
-  match T.checkpoint_budget_binding budget with
-  | Some (_, _, metadata, _, _) -> T.U.get metadata
-  | None -> 0L
-
 (* 错误终态存 aux 并回复（重读/finish 走 aux 原事实）。 *)
 let error_publish header binding operation stage started =
   let aux = T.make_checkpoint_error binding stage ~started in
@@ -342,101 +327,14 @@ let error_publish header binding operation stage started =
   operation.Registry.state <- Registry.TerminalState;
   T.locator_reply header aux
 
-let terminal_publish header operation aux =
-  operation.Registry.aux <- Some aux;
-  operation.Registry.state <- Registry.TerminalState;
-  T.locator_reply header aux
-
-(* import：材料收集 + arena.prepare + 下载 spool 开立 + 导入终态。 *)
-let run_import header binding budget (args : T.args_checkpoint_import) operation =
-  let cache = args.T.ci_cache in
-  let refs =
-    [ args.T.ci_plan; args.T.ci_manifest; args.T.ci_bundle; args.T.ci_compatibility ]
+(* 须持 Registry 锁。只记录本次未开始，不推断原 proof 操作已停稳。 *)
+let unavailable header binding operation view =
+  let stage = match view with
+    | T.ObserveCheckpoint _ | T.EncodeCheckpoint _ | T.ImportCheckpoint _ -> T.ValidateStage
+    | T.CollectCheckpoint _ -> T.CollectStage
+    | T.ActivateCheckpoint _ -> T.ActivateStage
   in
-  let outcomes = List.map (fun ref -> Arena.register_import_material ~cache ref) refs in
-  if List.exists (fun outcome -> outcome = `Conflict) outcomes then
-    T.make_protocol_error header T.BindingConflict T.ExistingOperation T.fact_unknown
-  else if List.exists (fun outcome -> outcome = `Missing) outcomes then
-    (* 材料缺（驱动侧先上传后请求，缺即异常）：已准入并尝试 ⇒ 错误终态。 *)
-    error_publish header binding operation T.DecodeStage true
-  else
-    match !boot_ref with
-    | None -> error_publish header binding operation T.ValidateStage true
-    | Some boot -> (
-        (* instance/epochs 取 boot（run_request 已核 header 与 boot 一致）。 *)
-        match
-          Arena.prepare_import ~cache ~binding ~group:args.T.ci_group
-            ~instance:(T.boot_instance boot)
-            ~backend_epoch:(T.boot_backend_epoch boot)
-            ~manager_epoch:(T.boot_manager_epoch boot)
-            ~plan:args.T.ci_plan ~manifest:args.T.ci_manifest
-            ~bundle:args.T.ci_bundle ~compatibility:args.T.ci_compatibility
-            ~manifest_cap:(metadata_cap_of budget)
-        with
-        | `Conflict ->
-            T.make_protocol_error header T.BindingConflict T.ExistingOperation
-              T.fact_unknown
-        | `Missing _ | `Decode _ ->
-            error_publish header binding operation T.DecodeStage true
-        | `Validate _ ->
-            error_publish header binding operation T.ValidateStage true
-        | `Prepared (map_bytes, mapping) ->
-            (* 下载 spool 先开立（后续 pull 才有材料），再发布导入终态；
-               私有恢复图登记按 cim_rows（本批行留空，无可登记项）。 *)
-            Arena.open_download mapping ~operation:(T.op_binding_operation binding)
-              map_bytes;
-            let aux =
-              T.make_checkpoint_terminal (T.ImportedArtifact (args, mapping))
-            in
-            terminal_publish header operation aux)
-
-(* activate：permit 与 arena/导入终态核对 ⇒ ActivatedArtifact（group 取
-   arena 记的导入组）。 *)
-let run_activate header binding (args : T.args_checkpoint_activate) operation =
-  let permit = args.T.activation in
-  let fail () = error_publish header binding operation T.ActivateStage true in
-  let epoch_ok =
-    match !boot_ref with
-    | Some boot ->
-        T.Id.get permit.T.ap_instance = T.Id.get (T.boot_instance boot)
-        && T.U.get permit.T.ap_backend_epoch
-           = T.U.get (T.boot_backend_epoch boot)
-        && T.U.get permit.T.ap_manager_epoch
-           = T.U.get (T.boot_manager_epoch boot)
-    | None -> false
-  in
-  if (not epoch_ok) || T.U.get permit.T.binding_revision <= 0L then fail ()
-  else
-    match Arena.take_for_activation permit.T.ap_cache_id with
-    | None ->
-        (* cache 不在 Prepared（未导入或已激活）：激活失败错误终态。 *)
-        fail ()
-    | Some entry -> (
-        let entry : Arena.import_entry = entry in
-        let import_ok =
-          Registry.with_tables (fun () ->
-              match Registry.find_operation_by_id permit.T.import_operation with
-              | Some ({ Registry.aux = Some aux; _ } as import_op) ->
-                  T.receipt_key_equal (T.locator_terminal_key aux)
-                    permit.T.import_receipt_key
-                  && T.receipt_key_equal (T.locator_terminal_key aux)
-                       args.T.ca_import_receipt
-                  && Int64.compare (T.U.get (T.op_seq import_op.Registry.binding))
-                       (T.U.get (T.op_seq binding)) < 0
-                  && (match entry.import_binding with
-                      | Some known ->
-                          T.op_binding_equal known import_op.Registry.binding
-                      | None -> false)
-              | _ -> false)
-        in
-        match (entry.group, import_ok) with
-        | Some group, true ->
-            Arena.mark_activated permit.T.ap_cache_id;
-            let aux =
-              T.make_checkpoint_terminal (T.ActivatedArtifact (args, group))
-            in
-            terminal_publish header operation aux
-        | _ -> fail ())
+  error_publish header binding operation stage false
 
 let run_request ~request ~header ~view =
   match !boot_ref with
@@ -446,42 +344,21 @@ let run_request ~request ~header ~view =
         T.make_protocol_error header T.invalid_input T.not_admitted T.fact_unknown
       else
         let binding = T.checkpoint_request_binding view in
-        let admitted =
-          Registry.with_tables (fun () ->
-              match Registry.find_operation binding with
-              | Some { aux = Some aux; _ } ->
-                  (* 幂等：同 binding 已有 aux ⇒ 原样重放。 *)
-                  `Replay aux
-              | Some _ -> `Conflict
-              | None -> (
-                  match admit header binding request with
-                  | `Rejected reply -> `Rejected reply
-                  | `Admitted budget ->
-                      Registry.highest_seen := T.U.get (T.op_seq binding);
-                      let operation = make_aux_operation binding in
-                      Registry.register_operation binding operation;
-                      `Fresh (operation, budget)))
-        in
-        match admitted with
-        | `Replay aux -> T.locator_reply header aux
-        | `Rejected reply -> reply
-        | `Conflict ->
-            T.make_protocol_error header T.BindingConflict T.ExistingOperation
-              T.fact_unknown
-        | `Fresh (operation, budget) ->
-            if not (budget_pairing_ok budget view) then
-              T.make_protocol_error header T.invalid_input T.not_admitted
-                T.fact_unknown
-            else
-              match view with
-              | T.ObserveCheckpoint _ ->
-                  (* observe 本批未接真实观测：明确错误终态，不假成功。 *)
-                  error_publish header binding operation T.ValidateStage false
-              | T.CollectCheckpoint _ ->
-                  error_publish header binding operation T.CollectStage false
-              | T.EncodeCheckpoint _ ->
-                  error_publish header binding operation T.ValidateStage false
-              | T.ImportCheckpoint args ->
-                  run_import header binding budget args operation
-              | T.ActivateCheckpoint args ->
-                  run_activate header binding args operation
+         Registry.with_tables (fun () ->
+               match Registry.find_operation binding with
+               | Some { aux = Some aux; _ } ->
+                   (* 幂等：同 binding 已有 aux ⇒ 原样重放。 *)
+                   T.locator_reply header aux
+               | Some _ ->
+                   T.make_protocol_error header T.BindingConflict T.ExistingOperation
+                     T.fact_unknown
+               | None -> (
+                   match admit header binding request with
+                   | `Rejected reply -> reply
+                   | `Admitted budget when not (budget_pairing_ok budget view) ->
+                       T.make_protocol_error header T.invalid_input T.not_admitted T.fact_unknown
+                   | `Admitted _ ->
+                       Registry.highest_seen := T.U.get (T.op_seq binding);
+                       let operation = make_aux_operation binding in
+                       Registry.register_operation binding operation;
+                       unavailable header binding operation view))

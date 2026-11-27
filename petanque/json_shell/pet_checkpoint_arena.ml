@@ -17,7 +17,8 @@
     输入配额保持占用（真实材料仍在内存，与 source 封存同口径），只在所属
     scope Closed 时经 discard_operation 按属主操作回收并释放配额；下载材料
     的 release 是真实清理（释放字节、置 released，后续 pull 报 Retired）；
-    本批导入映射行留空（真实 map 由后续 owner 输入，见 prepare 注释）。
+    下方旧 prepare 只是结构校验脚手架；空 map 不能证明恢复。ordinary 路由
+    不调用这些入口，未重建并探测实际 kernel roots 前不得恢复发布。
     锁序约定：本模块锁 → Registry 锁（输入配额记账），禁止反序。 *)
 
 module T = Ccv_protocol.Types

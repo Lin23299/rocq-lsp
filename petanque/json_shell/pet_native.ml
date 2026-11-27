@@ -179,6 +179,8 @@ module Registry = Pet_native_support.Pet_registry
 module Refresh = Pet_native_support.Pet_environment_refresh
 module Sync = Pet_native_support.Pet_source_sync
 module Checkpoint_dispatch = Pet_native_support.Pet_checkpoint_dispatch
+module Checkpoint_export = Pet_native_support.Pet_checkpoint_export
+module Checkpoint_observe = Pet_native_support.Pet_checkpoint_observe
 module Query_view = Pet_native_support.Pet_query_view
 module Query = Pet_native_support.Pet_query
 module Inspect = Pet_native_support.Pet_inspect
@@ -605,7 +607,7 @@ let pull_one header (op : Registry.operation) =
   in
   (* 步前快照（spec §1.2）：中断真实发生时作为恢复父快照。 *)
   let snapshot = Shell.snapshot_doc doc in
-  let doc, outcome = Shell.step_doc ~token ~doc ~cursor:(Int64.to_int op.cursor) in
+  let doc, outcome = Shell.step_doc_with_node ~token ~doc ~cursor:(Int64.to_int op.cursor) in
   begin match outcome with
     | `Interrupted _ -> () (* 中断路径下面统一入账，不回 Ready *)
     | _ -> with_tables (fun () -> op.state <- Registry.Ready)
@@ -630,7 +632,8 @@ let pull_one header (op : Registry.operation) =
       with_tables (fun () -> op.interrupt_snapshot <- Some snapshot);
       with_tables (fun () -> settle_interrupted_reply header op snapshot)
   | `Unknown -> fail "nativeface: single-step outcome unknown"
-  | `Step (stop, state) ->
+  | `Step (stop, executed) ->
+      let state = Fleche.Doc.Node.state executed in
       let node = node_id op (T.U.get seq) and next_cursor = uint (Int64.of_int stop) in
       let r = T.make_step_receipt op.binding ~parent:op.parent ~node ~source:op.source
           ~command_start:(uint op.cursor) ~command_end:next_cursor ~next_cursor ~line:op.line
@@ -638,7 +641,9 @@ let pull_one header (op : Registry.operation) =
       (* 线表同步（spec §1.1）：成功步进后 frontier 推进到新节点，前沿 state =
          所执行节点的真实 state（续接 / fork 的执行起点）。 *)
        with_tables (fun () ->
-           Hashtbl.replace Registry.consumed_spans (T.Id.get op.line) (node, op.cursor, T.U.get next_cursor);
+            Checkpoint_export.record_step_locked op ~seq:(T.U.get seq) ~node
+              ~stop:(T.U.get next_cursor) executed;
+            Hashtbl.replace Registry.consumed_spans (T.Id.get op.line) (node, op.cursor, T.U.get next_cursor);
            Hashtbl.replace Registry.step_nodes (T.Id.get node) (op.binding, T.U.get seq, T.U.get next_cursor);
            op.doc <- Some doc; op.parent <- node; op.cursor <- T.U.get next_cursor;
           op.pending <- Some r;
@@ -1467,7 +1472,8 @@ let serve () =
 let () =
   Coq.Limits.start ();
   let token = Coq.Limits.Token.create () in
-  (match Shell.init_agent ~token ~debug:false ~record_comments:false
+  (match Shell.init_agent_with_loaders ~load_module:Checkpoint_observe.load_module
+           ~load_plugin:Checkpoint_observe.load_plugin ~token ~debug:false ~record_comments:false
            ~roots:[Sys.getcwd ()] with
    | Ok () -> ()
    | Error error ->
