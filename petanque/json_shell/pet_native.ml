@@ -1150,7 +1150,19 @@ let step_reply ~request request_view =
                               match frontier_command doc with
                               | Some range -> range
                               | None -> (cursor_int, cursor_int) in
-                            T.make_entry_boundary header binding ~target:logical_target
+                             (* 只认已定位的目标声明与封存原文；后缀即使未被执行，
+                                也不能把已有证明、注释或其它命令当成空槽。 *)
+                             let insert_at_end = match target, Registry.source_bytes context_op.source with
+                               | T.Theorem name, Some raw when start < stop && stop <= String.length raw
+                                   && T.op_binding_line_owner binding = T.op_binding_line_owner context_op.binding
+                                   && T.Id.get (T.op_binding_source binding) = T.Id.get context_op.source
+                                   && raw = doc.Fleche.Doc.contents.raw
+                                   && theorem_at_cursor doc (T.Text.get name) context_op.cursor ->
+                                   let rec blank i = i = String.length raw ||
+                                     (match raw.[i] with ' ' | '\n' | '\t' | '\r' -> blank (i+1) | _ -> false) in
+                                   blank stop
+                               | _ -> false in
+                             T.make_entry_boundary ~insert_at_end header binding ~target:logical_target
                               ~node:line_state.frontier
                               ~command_start:(uint (Int64.of_int start))
                               ~command_end:(uint (Int64.of_int stop))
