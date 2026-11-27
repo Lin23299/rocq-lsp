@@ -11,3 +11,9 @@
  (alias runtest)
  (action
   (run %{exe:cold_locate_probe.exe} %{exe:../pet_native.exe} .)))
+
+(test
+ (name checkpoint_probe)
+ (modules checkpoint_probe)
+ (modes native)
+ (libraries pet_native_runtime pet_native_support ccv_protocol yojson))

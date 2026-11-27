@@ -457,7 +457,7 @@ let prepare_import ~cache ~binding ~group ~instance ~backend_epoch ~manager_epoc
               prepare_validated ~cache ~binding ~group ~instance ~backend_epoch
                 ~manager_epoch ~manifest ~manifest_cap manifest_bytes
             with
-            | `Prepared (map_bytes, mapping) as prepared ->
+             | `Prepared _ as prepared ->
                 entry.phase <- Prepared;
                 entry.group <- Some group;
                 entry.import_binding <- Some binding;

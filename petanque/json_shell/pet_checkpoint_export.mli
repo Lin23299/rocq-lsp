@@ -5,7 +5,7 @@ val record_step_locked :
   Pet_registry.operation -> seq:int64 -> node:T.Id.t -> stop:int64 ->
   Fleche.Doc.Node.t -> unit
 
-type failure = Unavailable | Busy | Limit | Cutoff | Marshal_failed
+type failure = Unavailable | Busy | Limit | Cutoff | Marshal_failed of string
 
 type packed_step = private {
   node : string;

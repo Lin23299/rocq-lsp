@@ -36,7 +36,7 @@ let record_step_locked (op : Registry.operation) ~seq ~node ~stop executed =
     Hashtbl.replace edges seq { node; parent = op.parent; start = op.cursor; stop; witness }
   end
 
-type failure = Unavailable | Busy | Limit | Cutoff | Marshal_failed
+type failure = Unavailable | Busy | Limit | Cutoff | Marshal_failed of string
 
 type packed_step = {
   node : string;
@@ -94,7 +94,7 @@ let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
        && op.acked_through = seq && op.line_revision = revision
        && T.U.get op.expected_revision = 0L && revision = seq
        && op.source = T.op_binding_source op.binding
-       && op.source = T.op_binding_source binding && Option.is_none op.root_state) Unavailable in
+       && op.source = T.op_binding_source binding && Stdlib.Option.is_none op.root_state) Unavailable in
   (* 初始化根也计入 root cap。 *)
   let* () = require (seq > 0L && seq < root_cap && seq <= 65536L) Limit in
   let* doc = match op.doc with Some doc -> Ok doc | None -> Error Unavailable in
@@ -107,7 +107,7 @@ let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
   let size = String.length raw in
   let rec walk seq node stop next acc =
     if seq = 0L then
-      let* () = require (stop = 0L && Option.is_none next
+      let* () = require (stop = 0L && Stdlib.Option.is_none next
         && Hashtbl.find_opt Registry.root_nodes (T.Id.get node) = Some line) Unavailable in
       Ok { root = T.Id.get node; root_state = doc.root; source = T.Id.get op.source;
            source_digest = digest; source_bytes = size; steps = Array.of_list acc }
@@ -152,7 +152,7 @@ let encode_prefix ~binding ~line ~revision ~frontier ~root_cap ~byte_cap ~should
   let result =
     match Marshal.to_buffer buf 0 (Bytes.length buf) ("pet-local-prefix", prefix) [] with
     | used -> Ok used
-    | exception (Failure _ | Invalid_argument _) -> Error Marshal_failed in
+    | exception (Failure reason | Invalid_argument reason) -> Error (Marshal_failed reason) in
   let* () = check () in
   let* used = result in
   (* 返回有效长度而非复制一份 spool；尾部未使用字节不是制品。 *)

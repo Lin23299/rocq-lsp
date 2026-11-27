@@ -17,9 +17,9 @@ ordinary 上 observe/collect/encode 都仍是未开始的错误终态。import/a
 | NC03 / NC04 | NC01 当前兼容性重核、NC02 exact-set 重采、v1 manifest/TOC/doc 投影，以及对已授 ND04 额度的一次 buffer 与实际 spool 双份占用记账。真实输出要在终态前建立同 operation 的有界下载 lease；配对沿 `native-driver.md` §9.3–9.5，释放依据 PS02/PS27 整对象消费证据，不能把逐块 ACK 当持久事实。 |
 | NC06–NC08 | PS36 permit、可信材料及 exact source allowlist；恢复后实际探测每个根、生成新 locator 的完整 mapping、PS30/PS31 的发表与当前性证据。旧的空 mapping 仅有结构含义。 |
 
-## D1 窗口释放后定向验证
+## 窗口释放后的实际结果
 
-1. 在本树编译 `petanque/json_shell/pet_native.exe`，只运行 `petanque/json_shell/test` 的小型既有回归；核普通 Shell 初始化、native loader 回调类型及 B1 cold locate/ACK/query 均不回归。
-2. 用真实 Pet 小脚本（至少两个成功步，含 proof 内取样），在测试构建的 ordinary 串行点以实际 `BeginLine`/`PullStep`/`AckStep` 结果调用两个私有入口。断言 pending 时拒绝，ACK 后父边、源摘要/字节范围与两步实际 AST/状态一致；真实加载记录能区分成功和失败，不把静态链接单位或零新增加载伪作新制品。
-3. 用同一进程的自生成本地包做测试侧解码，检查有效长度、全部根可读与共享对象；另测根/缓冲不足、切换 source、陈旧 revision、候选前沿、Marshal 返回后 cutoff。实际运行态若含不支持值，记录失败的句子与载荷组合，不放宽 Marshal flags。核错误路径无 spool、无成功终态，原线还能继续 ACK/推进。
-4. 检查五个公开分支的真实四通道往返：匹配预算只得到可重读的错误终态；不匹配不占准入序号；仅上传结构合法的 manifest/bundle 不产生 map，也不可激活。接齐上表合同之后再验 Manager 的完整制品链。
+- 指定的 `fcil` 命令在 `ppx_import` 缺失处停止；指定协议库可发现，但还需要 `digestif.ocaml`。只读依赖补齐试跑后，`fcil` 与现成 `ppxlib` 仍因 `Location` implementation CRC 不同而无法链接，不能把同为 OCaml 4.14.2 视为可混用。成功验证改用同为 Rocq 9.0.0 的 `rocq90` 编译器与内核，协议库仍取 `/tmp/opencode/c2-1127-lib`；缺少的 `digestif`/`eqaf` 通过本树 `_build/c2-deps` 的只读链接提供（用 META，避免较新版 Dune 元数据）。编译和运行都持 `flock -x /tmp/opencode/ccv-build-1127.lock`，`dune -j 1 --profile release`，不修改共享安装。`release` 避开与本切片无关的既有未用声明告警；本切片修复了 Rocq `Option` 遮蔽下的编译错误。
+- `pet_native.exe` 构建成功，`petanque/json_shell/test` 通过。既有 cold locate 走真实四通道。新增 `checkpoint_probe` 在同进程串行调用生产初始化、source 封存与 `BeginLine` / `PullStep` / `AckStep` 处理器；请求和回执经过 typed codec，ACK 键取自实际 step 回执。
+- `Lemma ck_probe : True. Proof. exact I. Qed.` 的前两步 ACK 后采集到两个证明态及 AST；边、区间、源摘要与回执/原字节一致，初始化根单独保留且没有伪造 AST 或范围。一次 `Marshal.to_buffer []` 得 **1,107,899 字节**，本进程回读后两个证明态都能经 `Coq.State.in_state` / `Coq.Goals.reify` 访问各自聚焦目标。1 字节缓冲真实溢出；陈旧版本、未 ACK 前沿、根额度不足和编码后 cutoff 都拒绝，原热线上第三步仍能 ACK。因包只在测试进程内解码，这一见证不代表跨进程兼容或已走通 import。
+- 同一探针还核了真实失败加载的观测记录，以及五个公开阶段在匹配预算下稳定重放 `not_started` 错误（没有新增调试 wire 方法）。后续仍需对补齐依赖且 ABI 一致的 `fcil` 重验，并在正式生产者接通后验证换源/候选拒绝、输出租约和 Manager 的完整链路。
