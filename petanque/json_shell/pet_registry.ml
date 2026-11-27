@@ -90,6 +90,29 @@ let file_bindings : (string, string) Hashtbl.t = Hashtbl.create 7
 let cold_contexts : (string, unit) Hashtbl.t = Hashtbl.create 7
 let theorem_prefixes : (string, string * T.Id.t * T.Id.t) Hashtbl.t = Hashtbl.create 7
 let consumed_spans : (string, T.Id.t * int64 * int64) Hashtbl.t = Hashtbl.create 7
+(* 已执行步的实际节点账本：line -> (start, stop, node, source)（新→旧）。
+   跨 operation 只追加；source 用来区分源代际，避免前缀跨代错取节点。
+   调用方须在 with_tables 临界区内读写（pet_native 记、source_sync 快照读）。 *)
+let node_records : (string, (int64 * int64 * T.Id.t * T.Id.t) list) Hashtbl.t =
+  Hashtbl.create 17
+let remember_node ~line ~start ~stop ~node ~source =
+  let key = T.Id.get line in
+  let previous = (match Hashtbl.find_opt node_records key with Some xs -> xs | None -> []) in
+  Hashtbl.replace node_records key ((start, stop, node, source) :: previous)
+let line_nodes key =
+  (match Hashtbl.find_opt node_records key with Some xs -> xs | None -> [])
+(* 源同步回卷后丢弃该线在该源上越过保留前缀的旧节点记录，避免下一次
+   前缀选择从已废弃的分支取“更晚”的实际节点。 *)
+let drop_nodes_after ~line ~source ~limit =
+  let key = T.Id.get line in
+  let kept =
+    List.filter
+      (fun (_, stop, _, src) ->
+         T.Id.get src <> T.Id.get source
+         || Int64.compare stop limit <= 0)
+      ((match Hashtbl.find_opt node_records key with Some xs -> xs | None -> []))
+  in
+  Hashtbl.replace node_records key kept
 let seed_cold_context context = Hashtbl.replace cold_contexts (T.Id.get context) ()
 let initial_context_revision context ~line_revision =
   if Hashtbl.mem cold_contexts (T.Id.get context) then 1L else line_revision
@@ -111,6 +134,7 @@ let init () =
   Hashtbl.reset cold_contexts;
   Hashtbl.reset theorem_prefixes;
   Hashtbl.reset consumed_spans;
+  Hashtbl.reset node_records;
   operations := [];
   highest_seen := 0L;
   retired_through := 0L;

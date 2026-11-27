@@ -55,15 +55,27 @@ type source_alias = {
   alias_unchanged_prefix_end : int64;
   alias_publication : T.Id.t;
 }
-let aliases : (string, source_alias) Hashtbl.t = Hashtbl.create 7
-let alias_key source ancestor = T.Id.get source ^ "\000" ^ T.Id.get ancestor
-(* 调用方须持模块锁；同键异内容保留首条，不覆盖（单 writer 下不应发生）。 *)
+(* 结构化 (source, ancestor) 键：Id 允许 NUL，不能用字符串拼接做单射。 *)
+let aliases : ((string * string), source_alias) Hashtbl.t = Hashtbl.create 7
+let alias_key source ancestor = (T.Id.get source, T.Id.get ancestor)
+let alias_equal a ~(prefix_end : int64) ~publication =
+  a.alias_unchanged_prefix_end = prefix_end
+  && T.Id.get a.alias_publication = T.Id.get publication
+(* 调用方须持模块锁。同键同内容幂等；不同内容返回 true，由调用方在
+   Registry 图提交前拒绝。 *)
+let alias_conflict_locked ~source ~ancestor ~(prefix_end : int64) ~publication =
+  if T.Id.get source = T.Id.get ancestor || Int64.compare prefix_end 0L <= 0 then false
+  else match Hashtbl.find_opt aliases (alias_key source ancestor) with
+    | None -> false
+    | Some a -> not (alias_equal a ~prefix_end ~publication)
+(* 仅在 alias_conflict_locked 为 false（或同内容）后调用。 *)
 let remember_alias_locked ~source ~ancestor ~(prefix_end : int64) ~publication =
   if T.Id.get source <> T.Id.get ancestor && Int64.compare prefix_end 0L > 0 then begin
     let key = alias_key source ancestor in
     match Hashtbl.find_opt aliases key with
     | None -> Hashtbl.add aliases key { alias_unchanged_prefix_end = prefix_end; alias_publication = publication }
-    | Some _ -> ()
+    | Some a when alias_equal a ~prefix_end ~publication -> ()
+    | Some _ -> () (* 预检已拒绝；保留首条，避免发布后覆盖 *)
   end
 
 (* 该操作名下未 release 的 line_updates spool 数（item 5 EndScope 借用枚举用；
@@ -108,6 +120,26 @@ let alias_of ~source ~ancestor =
     ~finally:(fun () -> Mutex.unlock lock)
     (fun () -> Hashtbl.find_opt aliases (alias_key source ancestor))
 
+(* 诊断/定向探针：读取某 operation 的 line_updates spool 原字节。 *)
+let spool_text ~operation =
+  Mutex.lock lock;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock lock)
+    (fun () ->
+       let found = ref None in
+       Hashtbl.iter
+         (fun _ (s : spool) ->
+            if not s.released && T.Id.get s.operation = T.Id.get operation then
+              found := Some s)
+         spools;
+       match !found with
+       | None -> None
+       | Some s ->
+           let ic = open_in_bin s.path in
+           Fun.protect
+             ~finally:(fun () -> close_in_noerr ic)
+             (fun () -> Some (really_input_string ic s.bytes)))
+
 let fresh_uri () =
   incr uri_counter;
   Lang.LUri.of_string
@@ -116,26 +148,70 @@ let fresh_uri () =
 
 (* —— Registry 投影辅助(须在 with_tables 内调用)—— *)
 
-(* 单 context 近似：第一条 Mainline 线 + 其上最早登记的操作(= BeginLine 主线
-   操作, doc/source 持有者)。迭代顺序为新→旧, 取最后命中即最早登记。 *)
+(* context 归属：一条线的全部操作必须属于同一 context；无操作或跨 context
+   都是无法隔离的生产输入，必须在产生图/文档前拒绝。 *)
+type line_owner = Owner of string | No_owner | Mixed_owner
+
+let line_owner line_key =
+  let seen = ref None and mixed = ref false in
+  Registry.iter_operations (fun op ->
+      if T.Id.get op.line = line_key then
+        match T.op_binding_line_owner op.binding with
+        | ctx, _, _ ->
+            let current = T.Id.get ctx in
+            (match !seen with
+             | None -> seen := Some current
+             | Some known when String.equal known current -> ()
+             | Some _ -> mixed := true));
+  if !mixed then Mixed_owner
+  else match !seen with Some ctx -> Owner ctx | None -> No_owner
+
+(* 该线最早登记的操作（operations 列表新→旧，取最后一次命中）。 *)
+let context_op_for_line line_key =
+  let found = ref None in
+  Registry.iter_operations (fun op ->
+      if T.Id.get op.line = line_key then found := Some op);
+  !found
+
+(* carrier 按请求 context 选择：只考虑该 context 的 Mainline；多候选取最早
+   登记的操作，同序不同线视为歧义并拒绝。 *)
 let resolve_context context_id =
-  let chosen_line = ref None in
+  let target = T.Id.get context_id in
+  let best = ref None and ambiguous = ref false in
   Registry.iter_lines (fun key state ->
-      if !chosen_line = None && state.kind = Registry.Mainline then
-        chosen_line := Some key);
-  match !chosen_line with
-  | None -> None
-  | Some line_key ->
-      let op_ref = ref None in
-      Registry.iter_operations (fun op ->
-          if T.Id.get op.line = line_key then op_ref := Some op);
-      match !op_ref with
-      | None -> None
-      | Some context_op ->
-          (match T.op_binding_line_owner context_op.binding with
-           | ctx, _, _ when T.Id.get ctx = T.Id.get context_id ->
-               Some (line_key, context_op)
-           | _ -> None)
+      if state.kind = Registry.Mainline then
+        match line_owner key with
+        | Owner ctx when String.equal ctx target -> (
+            match context_op_for_line key with
+            | Some op ->
+                let seq = T.U.get (T.op_seq op.binding) in
+                (match !best with
+                 | None -> best := Some (seq, key, op)
+                 | Some (best_seq, _, _) when seq < best_seq -> best := Some (seq, key, op)
+                 | Some (best_seq, best_key, _) when seq = best_seq && not (String.equal key best_key) ->
+                     ambiguous := true
+                 | Some _ -> ())
+            | None -> ())
+        | Owner _ | No_owner | Mixed_owner -> ());
+  match !best with
+  | Some (_, key, op) when not !ambiguous -> Some (key, op)
+  | _ -> None
+
+(* 只枚举请求 context 的公开线；发现无操作/跨 context 的线即返回该线 key，
+   由调用方在 build_materials 之前拒绝。 *)
+let public_lines context_id =
+  let target = T.Id.get context_id in
+  let rows = ref [] and missing = ref None in
+  Registry.iter_lines (fun key state ->
+      match line_owner key with
+      | Owner ctx when String.equal ctx target ->
+          rows := (key, state.revision, state.frontier) :: !rows
+      | Owner _ -> ()
+      | No_owner | Mixed_owner ->
+          if !missing = None then missing := Some key);
+  match !missing with
+  | Some key -> `Error key
+  | None -> `Ok (List.sort (fun (a, _, _) (b, _, _) -> String.compare a b) !rows)
 
 (* 该 context 是否有未决步(pending receipt 或执行中的操作占 doc)。 *)
 let has_unsettled_work context_id =
@@ -147,14 +223,6 @@ let has_unsettled_work context_id =
           match T.op_binding_line_owner op.binding with
           | ctx, _, _ -> if T.Id.get ctx = T.Id.get context_id then unsettled := true);
   !unsettled
-
-(* 该 context 的全部公开线投影(本批单 context 近似：全部已登记线), 
-   按 line ID 排序(哈希表键天然去重)。 *)
-let public_lines () =
-  let rows = ref [] in
-  Registry.iter_lines (fun key state ->
-      rows := (key, state.revision, state.frontier) :: !rows);
-  List.sort (fun (a, _, _) (b, _, _) -> String.compare a b) !rows
 
 let retiring_status header binding stop_requested =
   T.make_retiring_status header binding
@@ -172,6 +240,7 @@ type snapshot = {
   line_rev : int64;
   line_frontier : T.Id.t;
   lines : (string * int64 * T.Id.t) list;  (* 按 line ID 排序的公开线投影 *)
+  node_records : (int64 * int64 * T.Id.t * T.Id.t) list; (* 该线实际节点(start,stop,node,source) *)
   sync_op : Registry.operation;            (* 本 binding 的 aux 操作 *)
   context_op : Registry.operation;         (* 主线操作(doc 持有者) *)
   old_raw : string;
@@ -184,9 +253,9 @@ type materials = {
   changed : bool;
   doc : Fleche.Doc.t;
   prefix_end : int;
-  kept : int;
+  carrier_open : bool;                     (* carrier 前沿是否实际落在保留前缀内 *)
   closing : (string * int64) list;         (* 回收线 (key, before_rev), 发布时 +1 *)
-  last_command : (int * int) option;       (* 最后保留节点 (start,end) 字节区间 *)
+  last_retained : (int * int * T.Id.t) option; (* 最后保留的实际节点(start,end,node) *)
   doc_bytes : string;
   digest_hex : string;
   digest : T.Digest.t;
@@ -196,14 +265,42 @@ type materials = {
   reclaim : T.Id.t;
 }
 
-(* 保留前缀内的账本节点 id 集合(与 pet_native 的 node/root id 方案一致)。 *)
-let retained_node_ids line_key kept =
-  let table = Hashtbl.create 8 in
-  for k = 1 to kept do
-    Hashtbl.replace table (Format.asprintf "node-%s-%d" line_key k) ()
-  done;
-  Hashtbl.replace table (Format.asprintf "root-%s" line_key) ();
-  table
+(* 保留前缀的实际节点：只认 pet_native 每步记下的 node id 与字节区间，
+   不按 node-<line>-<k> 拼串；跨 operation 的节点都在同一线账本里。 *)
+let source_is ~source (_, _, _, src) = T.Id.get src = T.Id.get source
+
+let carrier_frontier_end snap ~source =
+  let frontier = T.Id.get snap.line_frontier in
+  let root = Format.asprintf "root-%s" snap.line_key in
+  if String.equal frontier root then Some 0L
+  else
+    List.fold_left
+      (fun acc (_, stop, node, src) ->
+         match acc with
+         | Some _ -> acc
+         | None ->
+             if T.Id.get node = frontier && T.Id.get src = T.Id.get source
+             then Some stop else None)
+      None snap.node_records
+
+(* 实际节点选择：按 stop 取前缀内最后一个；records 可跨 operation 混合，
+   source 过滤保证不跨源代际。 *)
+let select_last_retained ~source ~prefix_end records =
+  let limit = Int64.of_int prefix_end in
+  List.fold_left
+    (fun acc (start, stop, node, src) ->
+       if source_is ~source (start, stop, node, src)
+          && Int64.compare stop limit <= 0 then
+         match acc with
+         | None -> Some (start, stop, node)
+         | Some (_, best_stop, _) when Int64.compare stop best_stop > 0 ->
+             Some (start, stop, node)
+         | _ -> acc
+       else acc)
+    None records
+
+let last_retained_node snap ~source prefix_end =
+  select_last_retained ~source ~prefix_end snap.node_records
 
 (* spool 文件写入：写失败返回 None(调用方按拒绝处理, 不留半成品)。 *)
 let write_spool_file bytes =
@@ -247,16 +344,30 @@ let build_materials header binding (snap : snapshot) ~old_source ~new_source =
           ~uri:old_doc.Fleche.Doc.uri ~old_raw:snap.old_raw ~old_doc
           ~new_raw:snap.new_raw
       in
-      (* 线表逐线(spec §2 步骤 5)：frontier 在保留前缀内 ⇒ before=after；
-         否则该线 closing(Retiring, frontier 保留原值, 版本 +1)。 *)
-      let retained = retained_node_ids snap.line_key result.kept in
+      (* 线表逐线(spec §2 步骤 5)：只有 carrier 前沿的实际节点落在保留前缀内
+         才 before=after；否则该线 closing(Retiring, frontier 保留原值, 版本 +1)。
+         节点身份取自 pet_native 的步进账本，跨 operation 覆盖。 *)
+      let carrier_end = carrier_frontier_end snap ~source:old_source in
+      let carrier_open =
+        (not result.changed)
+        || match carrier_end with
+           | Some stop -> Int64.compare stop (Int64.of_int result.prefix_end) <= 0
+           | None -> false
+      in
+      let last_retained =
+        match last_retained_node snap ~source:old_source result.prefix_end with
+        | Some (start, stop, node) ->
+            Some (Int64.to_int start, Int64.to_int stop, node)
+        | None -> None
+      in
       let closing = ref [] in
       let changes =
         List.map
           (fun (key, rev, frontier) ->
              let line_id = id_value key in
              let retained_line =
-               (not result.changed) || Hashtbl.mem retained (T.Id.get frontier)
+               (not result.changed)
+               || (String.equal key snap.line_key && carrier_open)
              in
              if retained_line then
                get
@@ -305,25 +416,10 @@ let build_materials header binding (snap : snapshot) ~old_source ~new_source =
                 (Format.asprintf "reclaim-sync-%s"
                    (T.Id.get (T.op_binding_operation binding)))
             in
-            let last_command =
-              if result.kept = 0 then None
-              else
-                let rec nth = function
-                  | [], _ -> None
-                  | node :: _, 0 -> Some node
-                  | _ :: rest, n -> nth (rest, n - 1)
-                in
-                match nth (result.doc.Fleche.Doc.nodes, result.kept - 1) with
-                | Some node ->
-                    Some
-                      ( (node : Fleche.Doc.Node.t).Fleche.Doc.Node.range.start.offset,
-                        (node : Fleche.Doc.Node.t).Fleche.Doc.Node.range.end_.offset )
-                | None -> None
-            in
             `Built
               { changed = result.changed; doc = result.doc;
-                prefix_end = result.prefix_end; kept = result.kept;
-                closing = !closing; last_command; doc_bytes; digest_hex;
+                prefix_end = result.prefix_end; carrier_open;
+                closing = !closing; last_retained; doc_bytes; digest_hex;
                 digest = get (T.Digest.make digest_hex); path; view;
                 after_ctx_rev; reclaim })
 
@@ -402,7 +498,9 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                                        (T.make_protocol_error header T.BindingConflict
                                           T.ExistingOperation T.fact_unknown)
                                  | _ -> (
-                                     let lines = public_lines () in
+                                     match public_lines context with
+                                     | `Error _ -> reject T.invalid_input
+                                     | `Ok lines ->
                                      match
                                        List.find_opt
                                          (fun (key, _, _) -> key = line_key)
@@ -413,7 +511,9 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                                          let snapshot =
                                            { context; ctx_key;
                                              ctx_rev = ctx_state.revision; line_key;
-                                             line_rev; line_frontier; lines; sync_op;
+                                             line_rev; line_frontier; lines;
+                                             node_records = Registry.line_nodes line_key;
+                                             sync_op;
                                              context_op; old_raw; new_raw; publication; budget }
                                          in
                                          (* 步骤 7：RETIRING 未决语义——context 有
@@ -443,6 +543,13 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                    ctx_state.sync_in_progress <- None);
                T.make_protocol_error header code T.not_admitted T.fact_unknown
            | `Built mat -> (
+               if alias_conflict_locked ~source:new_source ~ancestor:old_source
+                    ~prefix_end:(Int64.of_int mat.prefix_end) ~publication:snap.publication
+               then begin
+                 (* 预检在模块锁内、图提交前；冲突时不发布任何图/文档。 *)
+                 (try Unix.unlink mat.path with _ -> ());
+                 T.make_protocol_error header T.BindingConflict T.not_admitted T.fact_unknown
+               end else
                (* 原子发布：图变化(Registry 线表/context 记账/doc 替换)与 spool
                   登记在同一 with_tables 临界区内提交。 *)
                Registry.with_tables (fun () ->
@@ -481,17 +588,21 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                             | None -> ())
                          mat.closing;
                        snap.context_op.doc <- Some mat.doc;
-                       let retained = retained_node_ids snap.line_key mat.kept in
-                       if not (Hashtbl.mem retained (T.Id.get snap.line_frontier))
-                       then begin
+                       if not mat.carrier_open then begin
                          snap.context_op.cursor <- Int64.of_int mat.prefix_end;
                          snap.context_op.parent <-
-                           (if mat.kept = 0 then
-                              id_value (Format.asprintf "root-%s" snap.line_key)
-                            else
-                              id_value
-                                (Format.asprintf "node-%s-%d" snap.line_key mat.kept))
-                       end
+                           (match mat.last_retained with
+                            | Some (_, _, node) -> node
+                            | None -> id_value (Format.asprintf "root-%s" snap.line_key))
+                       end;
+                       (* 回卷后旧源上越过前缀的节点不再属于当前分支；所有
+                          closing 线（含 carrier）都要清，避免下次选到废弃节点。 *)
+                       List.iter
+                         (fun (key, _) ->
+                            Registry.drop_nodes_after ~line:(id_value key)
+                              ~source:old_source
+                              ~limit:(Int64.of_int mat.prefix_end))
+                         mat.closing
                      end;
                      ctx_state.revision <- mat.after_ctx_rev;
                      ctx_state.sync_in_progress <- None;
@@ -508,9 +619,9 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                       let boundary =
                         if not mat.changed then T.FNotApplicable
                         else
-                          match mat.last_command with
+                          match mat.last_retained with
                           | None -> T.FUnknown
-                          | Some (start, end_) ->
+                          | Some (start, end_, node) ->
                               (* Rust 端核 fact.source==SourceSynced.source(=new_source)，
                                  而 make_entry_boundary 取 binding.source；两者不一致时
                                  只能报 Unknown，不能发布注定对不上的 Known 边界。 *)
@@ -520,10 +631,7 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                                 T.FKnown
                                   (T.make_entry_boundary header binding
                                      ~target:new_source
-                                     ~node:
-                                       (id_value
-                                          (Format.asprintf "node-%s-%d" snap.line_key
-                                             mat.kept))
+                                     ~node
                                      ~command_start:(uint (Int64.of_int start))
                                      ~command_end:(uint (Int64.of_int end_)))
                       in

@@ -21,3 +21,13 @@
  (alias c4-prefix-probe)
  (action
   (run %{exe:source_sync_prefix_probe.exe})))
+
+(executable
+ (name source_sync_commit_probe)
+ (modules source_sync_commit_probe)
+ (libraries ccv_protocol petanque_shell pet_native_support yojson unix))
+
+(rule
+ (alias c4-commit-probe)
+ (action
+  (run %{exe:source_sync_commit_probe.exe})))
