@@ -791,8 +791,9 @@ let cold_locate header binding request file relative_file target =
                     let line_key = mint_cold_line context_id in
                     let line_id = id line_key in
                     let root_node = line_root line_key in
-                    Registry.register_line line_id ~revision:0L ~frontier:root_node
-                      ~frontier_state:None ~group:None ~kind:Registry.Mainline;
+                     Registry.register_line line_id ~revision:0L ~frontier:root_node
+                       ~frontier_state:None ~group:None ~kind:Registry.Mainline;
+                     Registry.seed_cold_context context_id;
                     let outcome =
                       match target with
                       | T.Root -> T.LocatedRoot
@@ -1045,7 +1046,7 @@ let step_reply ~request request_view =
                         let context_rev =
                           match sync_context_rev with
                           | Some rev -> rev
-                          | None -> line_state.revision in
+                           | None -> Registry.initial_context_revision context_id ~line_revision:line_state.revision in
                         (* expected_context / lineage 版本核对：可核才继续。 *)
                         let stale =
                           (match expected_context with

@@ -352,7 +352,7 @@ let prepare_locked ~header ~binding ~context ~expected_ctx ~expected_rev ~old_so
                                      match Registry.find_line (id_value line_key) with
                                      | Some line ->
                                          let state =
-                                           { revision = line.revision;
+                                            { revision = Registry.initial_context_revision context ~line_revision:line.revision;
                                              sync_in_progress = None }
                                          in
                                          Hashtbl.add contexts ctx_key state;
