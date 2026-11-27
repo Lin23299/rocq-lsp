@@ -6,6 +6,8 @@ module R = Pet_native_runtime
 module E = Pet_native_support.Pet_checkpoint_export
 module O = Pet_native_support.Pet_checkpoint_observe
 module A = Pet_native_support.Pet_checkpoint_dispatch
+module Restore = Pet_native_support.Pet_checkpoint_restore
+module Shell = Petanque_shell.Shell
 module J = Yojson.Safe
 
 let get label = function Ok x -> x | Error _ -> failwith label
@@ -67,16 +69,81 @@ let check_goal st =
       let proof = match Coq.State.lemmas ~st with
         | Some p -> p | None -> failwith "proof stack missing" in
       require "proof name" (Coq.State.Proof.name proof = "ck_probe");
-      let goals = Coq.Goals.reify ~compact:false ~ppx:(fun _ _ _ -> ()) proof in
-      List.length goals.goals) () in
+      let truth = match Nametab.locate (Libnames.qualid_of_string "True") with
+        | Names.GlobRef.IndRef i -> Constr.mkIndU (i, UVars.Instance.empty)
+        | _ -> failwith "True did not resolve to an inductive" in
+      let goals = Coq.Goals.reify ~compact:false
+          ~ppx:(fun _ sigma ty -> Constr.equal (EConstr.to_constr sigma ty) truth) proof in
+      match goals.goals with [goal] -> goal.ty | _ -> false) () in
   match goals.r with
-  | Coq.Protect.R.Completed (Ok 1) -> ()
-  | _ -> failwith "restored root did not expose the focused goal"
+  | Coq.Protect.R.Completed (Ok true) -> ()
+  | _ -> failwith "restored root did not expose the focused True goal"
 
-let () =
+let script = "Lemma ck_probe : True.\nProof.\nexact I.\nQed.\n"
+let byte_cap = 4_194_304
+
+let init () =
   R.init_kernel ~roots:[Sys.getcwd ()];
   R.init_tables ~boot:(get "boot" (T.decode_native_boot_binding S.message_limits boot));
-  let script = "Lemma ck_probe : True.\nProof.\nexact I.\nQed.\n" in
+  let uri = Lang.LUri.of_string "file:///tmp/ck_probe_bootstrap.v"
+    |> Lang.LUri.File.of_uri |> get "bootstrap file URI" in
+  let doc = Shell.make_doc ~token:(Coq.Limits.create_atomic ()) ~uri ~raw:"" in
+  (match doc.completed with
+   | Fleche.Doc.Completion.Failed _ -> failwith "checkpoint bootstrap failed"
+   | _ -> ());
+  uri, doc.root
+
+let restore_child ic =
+  let uri, bootstrap = init () in
+  let observed = O.snapshot () in
+  let bytes = input_binary_int ic in
+  require "private frame length" (bytes >= Marshal.header_size && bytes <= byte_cap);
+  let buf = Bytes.create bytes in
+  really_input ic buf 0 bytes;
+  (match input_char ic with _ -> failwith "trailing pipe data" | exception End_of_file -> ());
+  require "complete private frame" (Marshal.total_size buf 0 = bytes);
+  (* 只从 fork 前本探针创建的管道读一次。此检查是帧检查，不是 Marshal 安全解析器。 *)
+  let tag, (prefix : E.prefix) = Marshal.from_bytes buf 0 in
+  require "private frame tag" (tag = "pet-local-prefix");
+  let token = Coq.Limits.Token.create () in
+  let prepare raw root_cap = Restore.prepare ~token ~bootstrap ~uri ~source:"src" ~raw ~root_cap prefix in
+  require "source digest mismatch" (prepare ("X" ^ String.sub script 1 (String.length script - 1)) 8 = Error Restore.Source_mismatch);
+  require "restore root limit" (prepare script 2 = Error Restore.Root_limit);
+  let resumed = get "child kernel restore" (prepare script 8) in
+  let command_end = String.length "Lemma ck_probe : True.\nProof." in
+  require "restored exact stop" (resumed.stop = command_end);
+  require "restored frontier goal" (resumed.proof = Some ("ck_probe", 1));
+  check_goal resumed.doc.root;
+  let step doc cursor expected =
+    let doc, result = Shell.step_doc_with_node ~token ~doc ~cursor in
+    match result with
+    | `Step (stop, node) ->
+        let start = resumed.stop + cursor in
+        require "only the expected suffix was executed"
+          (String.trim (String.sub script start (resumed.stop + stop - start)) = expected);
+        doc, stop, Fleche.Doc.Node.state node
+    | _ -> failwith ("child did not execute " ^ expected) in
+  let doc, cursor, _ = step resumed.doc 0 "exact I." in
+  let doc, cursor, qed = step doc cursor "Qed." in
+  let _, eof = Shell.step_doc_with_node ~token ~doc ~cursor in
+  require "child reached EOF" (eof = `Eof);
+  let checked = Coq.State.in_state ~token ~st:qed ~f:(fun () ->
+      Coq.State.lemmas ~st:qed = None
+      && match Nametab.locate (Libnames.qualid_of_string "ck_probe") with
+         | Names.GlobRef.ConstRef c ->
+             let cb = Environ.lookup_constant c (Global.env ()) in
+             (match cb.Declarations.const_body with Declarations.OpaqueDef _ -> true | _ -> false)
+         | _ -> false) () in
+  (match checked.r with
+   | Coq.Protect.R.Completed (Ok true) -> ()
+   | _ -> failwith "Qed did not install the closed opaque theorem in the child kernel");
+  require "no extra fixture loads during restore" (O.snapshot () = observed);
+  Printf.printf "fresh child %d: restored goal at byte %d, executed exact I. and Qed., verified kernel theorem\n%!"
+    (Unix.getpid ()) resumed.stop
+
+let run_parent publish =
+  ignore (init ());
+  let observed = O.snapshot () in
   let source_digest = S.sha256 script in
   source script source_digest;
   let begin_args b = Printf.sprintf {|{"binding":%s,"line":"line","expected_revision":0,"edit":{"kind":"append"},"script_source":"src"}|} b in
@@ -124,22 +191,27 @@ let () =
   (match encode 1L with
    | Error (E.Marshal_failed "Marshal.to_buffer: buffer overflow") -> ()
    | _ -> failwith "one-byte buffer did not hit overflow");
-  let round_trip = match encode 4_194_304L with
+  let round_trip = match encode (Int64.of_int byte_cap) with
    | Ok (buf, used) ->
        require "Marshal framing" (used = Marshal.total_size buf 0 && used <= Bytes.length buf);
        let tag, (restored : E.prefix) = Marshal.from_bytes buf 0 in
        require "round-trip state" (tag = "pet-local-prefix" && Array.length restored.steps = 2 && Coq.State.lemmas ~st:restored.steps.(1).state <> None);
        Printf.printf "ACKed prefix: two proof states, local Marshal %d bytes\n" used;
-       Some restored
+       require "no extra fixture loads before export" (O.snapshot () = observed);
+       publish buf used;
+       restored
    | Error (E.Marshal_failed ("output_value: functional value" as reason)) ->
-       Printf.printf "ACKed prefix: two proof states, precise Marshal boundary: %s\n" reason;
-       None
+       failwith ("fixture no longer exports: " ^ reason)
    | Error (E.Marshal_failed reason) -> failwith ("unexpected Marshal boundary: " ^ reason)
    | Error _ -> failwith "ACKed prefix never reached Marshal" in
   let checks = ref 0 in
   require "late cutoff" (encode ~should_stop:(fun () -> incr checks; !checks = 4) 4_194_304L = Error E.Cutoff);
   let three, _ = pull 3 in
   ignore (ack 3 three);
+  let four, fact = pull 4 in
+  let start = int (member "command_start" fact) and stop = int (member "command_end" fact) in
+  require "hot parent reached Qed" (String.trim (String.sub script start (stop - start)) = "Qed.");
+  ignore (ack 4 four);
   let obs = O.snapshot () in
   require "runtime observation" (obs.word_size = Sys.word_size && obs.ocaml_version = Sys.ocaml_version && obs.main_units <> [] && not obs.overflow);
   let missing, oc = Filename.open_temp_file ~temp_dir:"." "checkpoint-missing-" ".cmxs" in
@@ -183,7 +255,37 @@ let () =
   let args b = Printf.sprintf {|{"binding":%s,"import_receipt":%s,"activation":{"activation_id":"act","control_id":"ctrl","cache_id":"cache","import_operation":"op-5","import_receipt_key":%s,"instance":"probe","backend_epoch":1,"manager_epoch":1,"binding_revision":1},"mapping":%s}|}
       b import_key import_key (artifact "checkpoint_map") in
   ignore (public "checkpoint_activate" 6 "import" na args "checkpoint_activate");
-  Stdlib.Option.iter (fun (restored : E.prefix) ->
-      Array.iter (fun (step : E.packed_step) -> check_goal step.state) restored.steps;
-      Printf.printf "local round trip: focused goal accessible in both deserialized proof states\n") round_trip;
-  Printf.printf "checkpoint probe: pending rejected, ACK lineage and caps checked, hot line continued\n"
+  Array.iter (fun (step : E.packed_step) -> check_goal step.state) round_trip.steps;
+  Printf.printf "checkpoint probe: local goals verified, separate hot parent %d ACKed through Qed.\n%!"
+    (Unix.getpid ())
+
+let () =
+  (* 先 fork 再初始化 Rocq；子进程没有父进程热状态。没有通过 argv、环境变量、
+     stdin、socket 监听或文件路径进入解码分支的入口。 *)
+  let read_fd, write_fd = Unix.pipe ~cloexec:true () in
+  match Unix.fork () with
+  | 0 ->
+      Unix.close write_fd;
+      let ic = Unix.in_channel_of_descr read_fd in
+      (match Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () -> restore_child ic) with
+       | () -> Unix._exit 0
+       | exception exn -> Printf.eprintf "checkpoint child: %s\n%!" (Printexc.to_string exn); Unix._exit 1)
+  | pid ->
+      Unix.close read_fd;
+      (* 子进程若提前退出，让写入报错并走 waitpid 清理。 *)
+      Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+      let oc = Unix.out_channel_of_descr write_fd in
+      let reaped = ref false in
+      Fun.protect ~finally:(fun () ->
+          close_out_noerr oc;
+          if not !reaped then begin
+            (try Unix.kill pid Sys.sigkill with Unix.Unix_error (Unix.ESRCH, _, _) -> ());
+            ignore (Unix.waitpid [] pid)
+          end) (fun () ->
+          run_parent (fun buf used ->
+              output_binary_int oc used;
+              output oc buf 0 used;
+              close_out oc;
+              let _, status = Unix.waitpid [] pid in
+              reaped := true;
+              require "fresh restoration child failed" (status = Unix.WEXITED 0)))

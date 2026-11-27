@@ -17,6 +17,13 @@ ordinary 上 observe/collect/encode 都仍是未开始的错误终态。import/a
 | NC03 / NC04 | NC01 当前兼容性重核、NC02 exact-set 重采、v1 manifest/TOC/doc 投影，以及对已授 ND04 额度的一次 buffer 与实际 spool 双份占用记账。真实输出要在终态前建立同 operation 的有界下载 lease；配对沿 `native-driver.md` §9.3–9.5，释放依据 PS02/PS27 整对象消费证据，不能把逐块 ACK 当持久事实。 |
 | NC06–NC08 | PS36 permit、可信材料及 exact source allowlist；恢复后实际探测每个根、生成新 locator 的完整 mapping、PS30/PS31 的发表与当前性证据。旧的空 mapping 仅有结构含义。 |
 
+## 私有跨进程恢复见证（续 `02aa94f`）
+
+- `checkpoint_probe` 在 Rocq 初始化前 `fork`，父子用同一探针二进制各自执行同一 Pet 初始化及空文档 bootstrap。子进程只从本探针在 fork 前创建的匿名管道接收父进程刚导出的完整帧；无外部参数、文件路径或公开 wire 可触发反序列化。此测试配方的实际加载观察未增加，不替代 IR21 preload 或 NC01 兼容核验。
+- `Pet_checkpoint_restore.prepare` 仅接收类型化私有 prefix：核源 ID/摘要/长度、根额度与实际父边/字节区间；逐根 unfreeze、访问解析、program 和目标结构，再回到 bootstrap。末根用于创建只含原源后缀的真实 Pet 文档（后缀坐标从零起，保留原停点偏移）。初始化根不构造伪 AST，失败子进程退出，不登记旧 locator 或对 Registry 发布线。
+- 用原 `rocq90` 依赖及锁单线程跑 `dune runtest -j 1 --profile release petanque/json_shell/test` 通过。子进程从字节 **29**（`Proof.` 后）恢复唯一聚焦目标 `True`，只执行 `exact I.` 与 `Qed.`，达到 EOF，且在内核查到已关闭的 opaque 定理；父进程随后也在原热线 ACK 到 `Qed.`。同长异内容源与不足的根额度均被拒绝。
+- 生产导入仍拒绝：待供应的硬前置是 IR21/PS29 可信 preload 与封存材料、NC01 当前完整加载/注册事实及 IR19 精确比对、PS36 本次导入 permit 与额度；此外还需 v1 manifest/源集合与新 locator mapping、PS30/PS31 发布闸。私有帧不进入该链。
+
 ## 窗口释放后的实际结果
 
 - 指定的 `fcil` 命令在 `ppx_import` 缺失处停止；指定协议库可发现，但还需要 `digestif.ocaml`。只读依赖补齐试跑后，`fcil` 与现成 `ppxlib` 仍因 `Location` implementation CRC 不同而无法链接，不能把同为 OCaml 4.14.2 视为可混用。成功验证改用同为 Rocq 9.0.0 的 `rocq90` 编译器与内核，协议库仍取 `/tmp/opencode/c2-1127-lib`；缺少的 `digestif`/`eqaf` 通过本树 `_build/c2-deps` 的只读链接提供（用 META，避免较新版 Dune 元数据）。编译和运行都持 `flock -x /tmp/opencode/ccv-build-1127.lock`，`dune -j 1 --profile release`，不修改共享安装。`release` 避开与本切片无关的既有未用声明告警；本切片修复了 Rocq `Option` 遮蔽下的编译错误。
