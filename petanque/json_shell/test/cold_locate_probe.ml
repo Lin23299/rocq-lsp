@@ -10,7 +10,7 @@ module S = Ccv_protocol.Strict_json
 
 let fail fmt = Format.kasprintf (fun s -> prerr_endline s; exit 2) fmt
 
-let contract_digest = "c6a32a545707af06fd780019596d9a0d50cc562c2b9adaf8060c518a8188893d"
+let contract_digest = Ccv_protocol.Compiled_protocol.contract_digest
 
 (* —— 帧IO（4 字节大端长度 + JSON）—— *)
 let write_frame fd raw =
@@ -134,12 +134,12 @@ let locate_request_json rpc_seq op_seq budget_id relative_file target_json
     (header_json rpc_seq) op_seq op_seq digest_arg budget_id relative_file
     target_json op_seq
 
-let budget_request_json rpc_seq op_seq budget_id digest =
+let budget_request_json ?(source="src-1") ?(method_="locate_context") ?(output=0) rpc_seq op_seq budget_id digest =
   let deadline = Int64.add (now_us ()) 60_000_000L in
   Format.sprintf
-    {|{"method":"register_budget","header":%s,"args":{"budget":{"budget":"%s","operation":"op-locate-%Ld","operation_seq":%Ld,"scope":"scope-1","source":"src-1","environment":"env-1","grant":"grant-1","grant_revision":1,"clock_boot":"boot-1","execution_deadline_us":%Ld,"recovery_deadline_us":%Ld,"output_deadline_us":%Ld,"output_bytes":0,"purpose":{"kind":"task"},"checkpoint_limits":{"status":"not_applicable"},"initial_request":{"method":"locate_context","phase":{"status":"not_applicable"},"digest":"%s"}},"applied_grant":"grant-1"}}|}
-    (header_json rpc_seq) budget_id op_seq op_seq
-    deadline (Int64.add deadline 60_000_000L) (Int64.add deadline 60_000_000L) digest
+    {|{"method":"register_budget","header":%s,"args":{"budget":{"budget":"%s","operation":"op-locate-%Ld","operation_seq":%Ld,"scope":"scope-1","source":"%s","environment":"env-1","grant":"grant-1","grant_revision":1,"clock_boot":"boot-1","execution_deadline_us":%Ld,"recovery_deadline_us":%Ld,"output_deadline_us":%Ld,"output_bytes":%d,"purpose":{"kind":"task"},"checkpoint_limits":{"status":"not_applicable"},"initial_request":{"method":"%s","phase":{"status":"not_applicable"},"digest":"%s"}},"applied_grant":"grant-1"}}|}
+    (header_json rpc_seq) budget_id op_seq op_seq source
+    deadline (Int64.add deadline 60_000_000L) (Int64.add deadline 60_000_000L) output method_ digest
 
 (* base64（RFC4648 标准字母表，精确 padding）。 *)
 let b64 text =
@@ -180,9 +180,67 @@ let contains_sub hay needle =
   in
   go 0
 
+(* 两次 BeginLine 在不同脚本上执行，同线上各有一个 stop=20 的真实节点。
+   NN03 必须保留旧源的节点而不是较新 ACK、同端点的续接节点。 *)
+let check_sync ~upload ~send ~next_rpc =
+  let open Yojson.Safe.Util in
+  let message method_ rpc args = Format.sprintf {|{"method":"%s","header":%s,"args":{%s}}|}
+      method_ (header_json rpc) args in
+  let expect kind raw =
+    let response = send raw in
+    (match T.decode_native_reply S.message_limits response with
+     | Ok _ -> () | Error _ -> fail "invalid native reply: %s" response);
+    let result = Yojson.Safe.from_string response |> member "result" in
+    if result = `Null || member "kind" result <> `String kind then fail "expected %s: %s" kind response;
+    result in
+  let start seq source method_ fields kind =
+    let budget = Format.sprintf "b-%Ld" seq in
+    let binding = Format.sprintf {|{"operation_id":"op-locate-%Ld","operation_seq":%Ld,"request_digest":"%s","context":"ctx","scope":"scope-1","source":"%s","environment":"env-1","budget":"%s"}|}
+        seq seq placeholder source budget in
+    let budget_rpc = next_rpc () in
+    let raw = request_with_digest (message method_ (next_rpc ()) (Format.sprintf {|"binding":%s,%s|} binding fields)) in
+    let binding = Yojson.Safe.from_string raw |> member "args" |> member "binding" in
+    let digest = binding |> member "request_digest" |> to_string in
+    ignore (expect "budget_registered" (budget_request_json ~source ~method_ ~output:8192 budget_rpc seq budget digest));
+    Yojson.Safe.to_string binding, expect kind raw in
+  let begin_line seq source rev = fst (start seq source "begin_line" (Format.sprintf
+      {|"line":"line","expected_revision":%d,"edit":{"kind":"append"},"script_source":"%s"|} rev source) "status") in
+  let call binding method_ fields kind = expect kind (message method_ (next_rpc ())
+      (Format.sprintf {|"binding":%s,%s|} binding fields)) in
+  let pull binding n = call binding "pull_step" (Format.sprintf {|"expected_step_seq":%d|} n) in
+  let step binding n rev =
+    let receipt = pull binding n "receipt" |> member "receipt" in
+    let key = member "key" receipt in
+    let ack = call binding "ack_step" (Format.sprintf {|"proof":{"receipt":%s,"durable_record":"record-%d"}|}
+        (Yojson.Safe.to_string key) rev) "ack" |> member "ack" in
+    if member "line_revision" ack <> `Int rev then fail "ACK revision";
+    receipt |> member "payload" |> member "fact" in
+  upload "cont" "          Check foo.";
+  upload "edited" "Definition foo := 1.\nDefinition bar := 3.\n";
+  let a = begin_line 1L "src-1" 0 in
+  let kept = step a 1 1 in
+  ignore (step a 2 2);
+  ignore (pull a 3 "terminal");
+  let b = begin_line 2L "cont" 2 in
+  let latest = step b 1 3 in
+  ignore (pull b 2 "terminal");
+  if member "command_end" kept <> `Int 20 || member "command_end" latest <> `Int 20
+     || member "node" kept = member "node" latest then fail "distinct ACK nodes at same offset";
+  let _, result = start 3L "edited" "sync_source"
+      {|"context":"ctx","expected_context":{"id":"ctx","revision":3},"old_source":"src-1","new_source":"edited","publication":"pub"|} "aux_terminal" in
+  let value = result |> member "terminal" |> member "value" in
+  let boundary = value |> member "boundary" |> member "value" in
+  if member "kind" value <> `String "source_synced"
+     || (value |> member "last_valid" |> member "value") <> member "node" latest
+     || member "entry_node" boundary <> member "node" kept
+     || member "entry_offset" boundary <> `Int 20 then fail "wrong retained boundary: %s" (Yojson.Safe.to_string value);
+  print_endline "C4 native ACK/NN03 boundary passed"
+
 let () =
-  if Array.length Sys.argv < 3 then
-    fail "usage: cold_probe <pet_native.exe> <workspace_dir>";
+  let sync = match Array.to_list Sys.argv with
+    | [_; _; _] -> false
+    | [_; _; _; "--sync"] -> true
+    | _ -> fail "usage: cold_probe <pet_native.exe> <workspace_dir> [--sync]" in
   let exe = Sys.argv.(1) and ws = Sys.argv.(2) in
   (* 四通道是全双工流（子进程在同一 fd 上读写）：用 socketpair。 *)
   let pairs =
@@ -216,8 +274,6 @@ let () =
   handshake fds.(4) "view" "nonce-v";
   (* 源码上传（source 通道 rpc_seq 从 1 起，严格递增）。 *)
   let script = "Definition foo := 1.\nDefinition bar := 2.\n" in
-  let src_digest = S.sha256 script in
-  let src_len = String.length script in
   let source_seq = ref 0 in
   let source_send method' extra =
     incr source_seq;
@@ -227,11 +283,11 @@ let () =
     let _ = read_frame source_r in
     ()
   in
-  source_send "source_begin"
-    (Format.sprintf {|{"source":"src-1","size":%d,"digest":"%s"}|} src_len src_digest);
-  source_send "source_chunk"
-    (Format.sprintf {|{"source":"src-1","offset":0,"bytes":"%s"}|} (b64 script));
-  source_send "source_finish" {|{"source":"src-1"}|};
+  let upload source text =
+    source_send "source_begin" (Format.sprintf {|{"source":"%s","size":%d,"digest":"%s"}|} source (String.length text) (S.sha256 text));
+    source_send "source_chunk" (Format.sprintf {|{"source":"%s","offset":0,"bytes":"%s"}|} source (b64 text));
+    source_send "source_finish" (Format.sprintf {|{"source":"%s"}|} source) in
+  upload "src-1" script;
   (* 定位场景：rpc_seq 与 operation_seq 独立计数；op seq 必须是 highest_seen+1。
      只有成功准入（needs_prefix/located）才推进 highest_seen；被拒场景不推进，
      下一个新操作仍用 highest_seen+1，否则只会命中 sequence_gap、测不到预期的
@@ -302,20 +358,24 @@ let () =
       (String.sub reply 0 (min 300 (String.length reply)));
     if not ok then incr failures
   in
-  scenario "cold-theorem-needs-prefix" "probe/cold.v"
-    {|{"kind":"theorem","name":"baz"}|} "needs_prefix";
-  scenario "cold-root-located" "probe/cold.v"
-    {|{"kind":"root"}|} "located";
-  (* 反斜杠路径：codec 接受、Pet 的 safe_relative_file 必须拒。 *)
-  scenario "cold-backslash-path-rejected" {|probe\\evil.v|}
-    {|{"kind":"end"}|} "protocol_error";
-  (* 同 file Id 异路径：文件绑定必须拒。 *)
-  scenario "cold-file-rebind-rejected" "probe/other.v"
-    {|{"kind":"end"}|} "protocol_error";
+  if sync then
+    check_sync ~upload ~next_rpc ~send:(fun raw -> write_frame ordinary_w raw; read_frame ordinary_r)
+  else begin
+    scenario "cold-theorem-needs-prefix" "probe/cold.v"
+      {|{"kind":"theorem","name":"baz"}|} "needs_prefix";
+    scenario "cold-root-located" "probe/cold.v"
+      {|{"kind":"root"}|} "located";
+    (* 反斜杠路径：codec 接受、Pet 的 safe_relative_file 必须拒。 *)
+    scenario "cold-backslash-path-rejected" {|probe\\evil.v|}
+      {|{"kind":"end"}|} "protocol_error";
+    (* 同 file Id 异路径：文件绑定必须拒。 *)
+    scenario "cold-file-rebind-rejected" "probe/other.v"
+      {|{"kind":"end"}|} "protocol_error"
+  end;
   (try Unix.kill pid Sys.sigkill with _ -> ());
   (try ignore (Unix.waitpid [] pid) with _ -> ());
   if !failures > 0 then begin
     Printf.printf "cold probe: %d scenario(s) FAILED\n" !failures;
     exit 1
   end;
-  Printf.printf "cold probe: all scenarios passed\n"
+  if not sync then print_endline "cold probe: all scenarios passed"

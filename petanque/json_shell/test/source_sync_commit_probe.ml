@@ -175,6 +175,24 @@ let setup_context ~boot ~token ~rpc ~op ~seq ~context ~scope ~line ~frontier
   (match R.add_budget budget with `Ok -> () | `Conflict -> fail "budget conflict");
   (sync_binding, u expected_rev)
 
+(* 先取实际线表遍历序，再分配序号：无论桶顺序如何，都先遇到较晚的并列。 *)
+let check_carrier_order seqs expected =
+  R.init ();
+  List.iter (fun key ->
+      R.register_line (id key) ~revision:0L ~frontier:(id "root")
+        ~frontier_state:None ~group:None ~kind:R.Mainline) ["a"; "b"; "c"];
+  let keys = ref [] in
+  R.iter_lines (fun key _ -> keys := key :: !keys);
+  let keys = List.rev !keys in
+  List.iter2 (fun line seq ->
+      let r = decode_request "carrier" (begin_line_json ~rpc:1L ~op:line ~seq
+          ~context:"carrier" ~scope:"scope" ~source:"src" ~line ~budget:"budget") in
+      let binding, line, _, source = begin_fields r in
+      R.register_operation binding (operation ~binding ~line ~source ~doc:None
+          ~parent:(id "root") ~acked_through:0L ~line_revision:0L)) keys seqs;
+  if Option.map fst (Sync.resolve_context (id "carrier")) <> Option.map (List.nth keys) expected
+  then fail "carrier: expected the unique minimum, rejecting only a minimum tie"
+
 let () =
   Coq.Limits.start ();
   let token = Coq.Limits.Token.create () in
@@ -286,4 +304,6 @@ let () =
   (match Sync.select_last_retained ~source:(id "src-a1") ~prefix_end:30 records with
    | Some (_, stop, node) when stop = 30L && T.Id.get node = "node-2-1" -> ()
    | _ -> fail "cross-operation prefix 30");
+  check_carrier_order [2L; 2L; 1L] (Some 2);
+  check_carrier_order [1L; 2L; 1L] None;
   print_endline "C4 commit probe passed"

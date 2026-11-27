@@ -187,7 +187,9 @@ let resolve_context context_id =
                 let seq = T.U.get (T.op_seq op.binding) in
                 (match !best with
                  | None -> best := Some (seq, key, op)
-                 | Some (best_seq, _, _) when seq < best_seq -> best := Some (seq, key, op)
+                 | Some (best_seq, _, _) when seq < best_seq ->
+                     best := Some (seq, key, op);
+                     ambiguous := false
                  | Some (best_seq, best_key, _) when seq = best_seq && not (String.equal key best_key) ->
                      ambiguous := true
                  | Some _ -> ())
