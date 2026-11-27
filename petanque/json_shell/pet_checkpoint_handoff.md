@@ -8,6 +8,13 @@
 
 ordinary 上 observe/collect/encode 都仍是未开始的错误终态。import/activate 也已切断旧空 map 成功发布；Arena 的结构检查不能充当导入状态探测。原 request/budget 配对仍然必须通过，错误终态按原 binding 重放，不推断任何 proof 操作停稳。
 
+## NC04 原操作交接（续 `f0b1dbf`）
+
+- `Pet_checkpoint_dispatch.publish_export` 是唯一的私有成对提交口。只接受 `Pet_checkpoint_product.encode` 返回的不可构造 `pair`，复核原 boot、encode args、登记预算和两对象实际字节，要求仍是未取消、未退役的同一 `Executing` 操作。Arena → Registry 锁序下同时登记两租约和原操作 export 回执。失败不留下半套租约；普通入口没有接入该提交口，仍拒绝成功。
+- 已登记的 `checkpoint_blob_pull/ack/release` 复用现有 view 通道。pull 核全 transfer 身份和 boot epochs，ACK 核原操作及块摘要；每流最多一个 pending，最多 8192 字节，原 offset/seq/credit 可精确重读。两对象同时占原预算的输出额度及 checkpoint 下载总账；不靠 finish、retire、超时或块 ACK 释放。驱动可在原输出期限内用已有 `download_checkpoint_material` 完整接收并校验。只有 Driver 带回已核的整对象记录才可 release；封存分支要求两流均已收齐、同一个 PS27 记录，放弃分支须有明确决定，缺记录则继续占用。Pet 核关联与进度，不把记录 ID 当成 Store 提交的证明。
+- **唯一下一生产者：Manager 的 export 执行适配器（M2 调度／M4 持久材料消费者）**。它需交给原操作：①真实 control/attempt 的冻结 selection/plan、requirements/compatibility 原字节及已登记且实际生效的预算；②同一停稳快照的 Entry/Step→native Node、读域、无别名与 view 排空事实；③当前完整 NC01/IR18 观察。它须登记并启动原 encode operation，在同一执行点调用 `encode` → `publish_export`，校验原回执后按同一预算读取两制品；PS02 完整持久化、PS27 明确提交后才回送 release。未接入此生产者前，不报告真实 PS27 或退役，也不启用公开成功。
+- 定向实测从真实 Rocq v1 格式写入器取得 961 字节 manifest 和 1,104,112 字节 bundle，经现有 typed NC04 请求/回复和 transfer 顺序完整收齐，核了全文摘要、块重放、错身份、额度、过期保留及明确放弃的释放。测试直接装配低层租约，不生成成功终态、真实 Store 记录或落盘替身；此前的跨进程恢复证据未重跑。
+
 ## rmcp-13 正式导出材料生产边界（续 `5095b57`）
 
 - `Pet_checkpoint_product.collect/encode` 是 NC02/03 的进程内交接口，使用现有 typed request/budget、PS34 selection、PS26 plan 和 requirements 的原字节，逐对象核 kind/长度/SHA-256，并调用现有 IR18 字段比较。把可信历史逐行与真实已 ACK 的原生节点交叉核对，encode 重新采集并与 requirements 对账。只支持无别名、单线、首个实执行节点即采用 Entry 的连续覆盖；无 AST/字节范围的 bootstrap 不写成 manifest 节点。TOC 来自捕获节点执行时的 AST 符号，区间/父行不合法则拒绝。

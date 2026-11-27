@@ -22,4 +22,4 @@
  (name checkpoint_format_probe)
  (modules checkpoint_format_probe)
  (modes native)
- (libraries pet_native_runtime pet_native_support petanque_shell ccv_protocol))
+ (libraries pet_native_runtime pet_native_support petanque_shell ccv_protocol unix yojson))

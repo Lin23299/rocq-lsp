@@ -4,9 +4,8 @@
       next_offset；expected digest/bytes；begin 时的完整 transfer 身份}，
       begin/chunk/finish 的状态迁移在此完成：chunk 按 offset 顺序累加、
       finish 总量 + SHA-256（S.sha256）核对后按 artifact_id 封存进材料表；
-    - 下载 spool（view 通道）：transfer id → {sealed bytes；offset/seq 游标；
-      pending 块；released}——pull/ack/release 只做簿记迁移，配对矩阵/预算/
-      期限/回复口径的判断归 dispatch；
+    - 下载 spool（view 通道）：transfer id → 原身份、预算、封存字节和游标。
+      Arena 核配对/额度/期限，dispatch 核通道身份并产生 wire 回复；
     - import arena：cache id → {材料集 artifact_id→bytes；phase =
       Preparing|Prepared|Activated；group；import_binding}。register_import_material
       收集材料，prepare 做反序列化 + Pet_checkpoint_graph.validate_* 全过 ⇒
@@ -41,13 +40,14 @@ type upload_state = {
 
 (* —— 下载 spool：transfer id（=artifact id）→ 封存字节 —— *)
 type download_state = {
-  artifact : T.artifact_ref;
-  operation : T.Id.t;                   (* 产出该材料的操作 id（导入终态的 operation） *)
+  transfer : T.checkpoint_transfer;     (* 完整身份；boot 在通道入口钉住 *)
+  budget : T.native_budget;
   mutable sealed : string;              (* release 后置空（真实清理） *)
   mutable offset : int64;               (* 已确认偏移 *)
   mutable seq : int64;                  (* 最后确认块 seq；0 = 从未确认 *)
-  mutable pending : (int64 * int64 * string) option;  (* (seq, end_offset, 原始块) *)
-  mutable released : bool;
+  mutable pending : (int64 * int64 * string) option;  (* (credit, end_offset, SHA-256) *)
+  mutable last_digest : string option;
+  mutable release : (T.blob_release_reason * T.Id.t) option;
 }
 
 (* —— import arena —— *)
@@ -73,6 +73,7 @@ let lock = Mutex.create ()
 let uploads : (string, upload_state) Hashtbl.t = Hashtbl.create 7
 let materials : (string, sealed_material) Hashtbl.t = Hashtbl.create 7
 let downloads : (string, download_state) Hashtbl.t = Hashtbl.create 7
+let download_reserved = ref 0L
 let imports : (string, import_entry) Hashtbl.t = Hashtbl.create 7
 
 let with_lock f =
@@ -84,6 +85,7 @@ let init () =
       Hashtbl.reset uploads;
       Hashtbl.reset materials;
       Hashtbl.reset downloads;
+      download_reserved := 0L;
       Hashtbl.reset imports)
 
 (* 该操作名下未 release 的下载 spool 数（item 5 EndScope 借用枚举用；本模块锁内）。 *)
@@ -91,7 +93,7 @@ let unreleased_downloads ~operation =
   let count = ref 0 in
   Hashtbl.iter
     (fun _ (d : download_state) ->
-       if not d.released && T.Id.get d.operation = T.Id.get operation then incr count)
+       if d.release = None && d.transfer.ct_operation = operation then incr count)
     downloads;
   !count
 
@@ -196,6 +198,7 @@ let finish_upload transfer_id operation :
 (* 按属主操作真实回收全部材料（item 5 EndScope Closed 用；本模块锁内，输入配额
    经 Registry 锁——锁序 本模块锁 → Registry 锁，调用方不得持 Registry 锁）：
    该操作的在途上传暂存、封存材料、下载 spool 记录、import arena 条目一并删除，
+   下载只删已释放墓碑；活动借用必须由 EndScope 在此前排空。
    并释放上传时占用的输入配额（封存后配额一直保持占用，这里是唯一释放路径；
    审核 12：reclaim=Known 发布时材料仍在内存）。返回删除的材料条数。 *)
 let discard_operation ~operation =
@@ -232,7 +235,7 @@ let discard_operation ~operation =
   let download_keys =
     Hashtbl.fold
       (fun key (d : download_state) acc ->
-         if T.Id.get d.operation = op_key then key :: acc else acc)
+         if T.Id.get d.transfer.ct_operation = op_key && d.release <> None then key :: acc else acc)
       downloads []
   in
   List.iter (Hashtbl.remove downloads) download_keys;
@@ -247,14 +250,59 @@ let discard_operation ~operation =
   List.iter (Hashtbl.remove imports) import_keys;
   !dropped
 
-(* —— 下载迁移（pull/ack/release 簿记；配对矩阵/预算归 dispatch）—— *)
+(* —— 下载迁移（原始预算与 lease 同寿命）—— *)
 
-(* 产出材料的下载 spool：导入终态发布时由 dispatch 开立。 *)
-let open_download (artifact : T.artifact_ref) ~operation bytes =
-  with_lock (fun () ->
-      Hashtbl.replace downloads (T.Id.get artifact.artifact_id)
-        { artifact; operation; sealed = bytes; offset = 0L; seq = 0L;
-          pending = None; released = false })
+(* 在获取账本锁前核完整字节，避免大包哈希阻塞控制通道。 *)
+let matches_download_bytes ((tr : T.checkpoint_transfer), bytes) =
+  let r = tr.ct_artifact in
+  Int64.of_int (String.length bytes) = T.U.get r.artifact_bytes
+  && T.Digest.get r.artifact_digest = S.sha256 bytes
+
+(* Arena 锁内，调用者已核不可变材料的全文身份。整批先核，无部分登记。
+   同一 operation 的同类租约只开一次；
+   released 墓碑保留到 scope 清理，防止重开。所有保留量计入 checkpoint 下载额度。 *)
+let open_export_locked ~boot ~budget ~manifest ~bundle =
+  let pair = [manifest; bundle] in
+  let first, _ = manifest and second, _ = bundle in
+  let operation = first.T.ct_operation in
+  let cap = T.U.get (T.boot_view_quota boot) in
+  let rec validate room = function
+    | [] -> `Ready room
+    | ((tr : T.checkpoint_transfer), bytes) :: rest ->
+        let r = tr.ct_artifact in
+        let n = Int64.of_int (String.length bytes) in
+        let size_ok = match T.checkpoint_output_budget budget tr with
+          | Some (metadata, bundle) ->
+              n <= T.U.get (if r.artifact_kind = T.CkBundle then bundle else metadata)
+          | None -> false in
+        if not size_ok || n <= 0L || n <> T.U.get r.artifact_bytes then `Rejected
+        else if n > room then `Capacity
+        else validate (Int64.sub room n) rest in
+  if first.ct_artifact.artifact_kind <> T.CkManifest
+     || second.ct_artifact.artifact_kind <> T.CkBundle
+     || first.ct_transfer = second.ct_transfer || second.ct_operation <> operation
+     || T.U.get first.ct_operation_seq <= 0L
+     || not (T.budget_for_checkpoint_entry boot budget) then `Rejected
+  else if Registry.deadline_expired budget `Execution || Registry.deadline_expired budget `Output then `Rejected
+  else if List.exists (fun ((tr : T.checkpoint_transfer), _) ->
+      Hashtbl.mem downloads (T.Id.get tr.ct_transfer)) pair
+      || Hashtbl.fold (fun _ d found -> found || d.transfer.ct_operation = operation) downloads false
+  then `Conflict
+  else
+    let available = min (Int64.sub cap !download_reserved) (T.U.get (T.budget_output_bytes budget)) in
+    match validate available pair with
+    | (`Rejected | `Capacity) as failure -> failure
+    | `Ready left ->
+        if Registry.deadline_expired budget `Execution || Registry.deadline_expired budget `Output then `Rejected
+        else begin
+          let entries = List.map (fun (transfer, sealed) ->
+              T.Id.get transfer.T.ct_transfer,
+              { transfer; budget; sealed; offset = 0L; seq = 0L;
+                pending = None; last_digest = None; release = None }) pair in
+          List.iter (fun (key, state) -> Hashtbl.add downloads key state) entries;
+          download_reserved := Int64.add !download_reserved (Int64.sub available left);
+          `Opened
+        end
 
 (* pull：credit 1..8192、seq=last_ack+1（或重放 pending）、offset=已确认偏移；
    二进制材料不做 UTF-8 截断；end=到达总量。块 ≤8192。 *)
@@ -267,28 +315,26 @@ let pull_download (transfer : T.checkpoint_transfer) ~seq ~offset ~credit :
       | None -> `Absent
       | Some d ->
           let total = Int64.of_int (String.length d.sealed) in
-          if d.released then `Retired d.offset
-          else if T.Id.get transfer.ct_operation <> T.Id.get d.operation
-                  || not (artifact_same transfer.ct_artifact d.artifact)
-          then `Rejected
-          else if credit < 1L || credit > 8192L then `Rejected
+          if transfer <> d.transfer || seq <= 0L || credit < 1L || credit > 8192L then `Rejected
+          else if d.release <> None then `Retired d.offset
+          else if Registry.deadline_expired d.budget `Output then `Rejected
           else if seq <= d.seq then `Retired d.offset
           else if seq <> Int64.succ d.seq then `Rejected
           else if offset <> d.offset then `Rejected
-          else if offset >= total then `Rejected
+          else if offset >= total then `Retired d.offset
           else
+            let chunk end_offset =
+              String.sub d.sealed (Int64.to_int offset) (Int64.to_int (Int64.sub end_offset offset)) in
             match d.pending with
-            | Some (pending_seq, pending_end, text) ->
-                if pending_seq = seq then
-                  `Chunk (offset, pending_end, text, pending_end = total)
+            | Some (pending_credit, pending_end, _) ->
+                if pending_credit = credit then
+                  `Chunk (offset, pending_end, chunk pending_end, pending_end = total)
                 else `Rejected
             | None ->
                 let want = Int64.min credit (Int64.sub total offset) in
-                let text =
-                  String.sub d.sealed (Int64.to_int offset) (Int64.to_int want)
-                in
                 let end_offset = Int64.add offset want in
-                d.pending <- Some (seq, end_offset, text);
+                let text = chunk end_offset in
+                d.pending <- Some (credit, end_offset, S.sha256 text);
                 `Chunk (offset, end_offset, text, end_offset = total))
 
 (* ack：核对 pending 块的 seq/end_offset/块 SHA-256 ⇒ 推进游标；同 seq 同 end_offset
@@ -299,37 +345,54 @@ let ack_download transfer_id ~operation ~seq ~end_offset ~digest :
       match Hashtbl.find_opt downloads (T.Id.get transfer_id) with
       | None -> `Absent
       | Some d ->
-          if T.Id.get d.operation <> T.Id.get operation then `Rejected
+          if d.transfer.ct_operation <> operation || seq <= 0L then `Rejected
+          else if d.release <> None then `Retired d.offset
+          else if Registry.deadline_expired d.budget `Output then `Rejected
           else
             match d.pending with
-            | Some (pending_seq, pending_end, text) when pending_seq = seq ->
-                if end_offset = pending_end && S.sha256 text = digest then begin
+            | Some (_, pending_end, pending_digest) when seq = Int64.succ d.seq ->
+                if end_offset = pending_end && pending_digest = digest then begin
                   d.pending <- None;
                   d.offset <- pending_end;
                   d.seq <- seq;
+                  d.last_digest <- Some digest;
                   `Acked (seq, pending_end)
                 end
                 else `Rejected
-            | _ when seq = d.seq && seq > 0L && end_offset = d.offset ->
+            | _ when seq = d.seq && end_offset = d.offset && d.last_digest = Some digest ->
                 `Acked (seq, d.offset)
             | _ when seq < d.seq -> `Retired d.offset
             | _ -> `Rejected)
 
 (* release：真实清理（释放封存字节、置 released；表项保留以对后续 pull/ack
    报 Retired）。重复 release 幂等回 `Released。 *)
-let release_download transfer_id ~operation :
+let release_download transfer_id ~operation ~reason ~record :
     [`Released | `Rejected | `Absent] =
   with_lock (fun () ->
       match Hashtbl.find_opt downloads (T.Id.get transfer_id) with
       | None -> `Absent
       | Some d ->
-          if T.Id.get d.operation <> T.Id.get operation then `Rejected
-          else begin
-            d.sealed <- "";
-            d.pending <- None;
-            d.released <- true;
-            `Released
-          end)
+          if d.transfer.ct_operation <> operation || Registry.deadline_expired d.budget `Recovery then `Rejected
+          else match d.release with
+          | Some known -> if known = (reason, record) then `Released else `Rejected
+          | None ->
+              (* sealed 是 Driver 已核 PS27 的引用。块 ACK 只是必要的接收进度，
+                 永不替代该引用；配对对象若已 sealed，须引用同一记录。 *)
+              let decision_ok = Hashtbl.fold (fun _ sibling ok ->
+                  ok && (sibling.transfer.ct_operation <> operation ||
+                    (match reason, sibling.release with
+                     | T.SealedUp, None -> sibling.offset = T.U.get sibling.transfer.ct_artifact.artifact_bytes
+                     | T.SealedUp, Some (T.SealedUp, known) -> known = record
+                     | T.Discarded, None | T.Discarded, Some (T.Discarded, _) -> true
+                     | _ -> false))) downloads true in
+              if not decision_ok then `Rejected
+              else begin
+                download_reserved := Int64.sub !download_reserved (Int64.of_int (String.length d.sealed));
+                d.sealed <- "";
+                d.pending <- None;
+                d.release <- Some (reason, record);
+                `Released
+              end)
 
 (* —— import arena —— *)
 

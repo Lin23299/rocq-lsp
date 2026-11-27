@@ -6,13 +6,8 @@
       输入配额；块 ≤8192；Base64 自解自编（标准字母表精确 padding，与
       pet_native 的 decode 对称）；已完整同身份 begin ⇒ BlobRegistered 幂等；
       回复 T.checkpoint_blob_result（header 逐字回显）。
-    - view 通道下载分支 serve_download/serve_release：pull/ack/release 按
-      checkpoint.rs checkpoint_transfer 的 View 侧矩阵（T.checkpoint_output_
-      budget）核对 operation/attempt/control 与输出期限；pull 出块
-      BlobChunkOut（end=到总量）；ack 核对后 BlobAcked；release 在 arena
-      真实清理后 BlobReleased。release 帧不携带完整 transfer（只有
-      transfer/operation id），预算配对以 spool 记账的 operation 为准
-      （驱动侧 checkpoint_transfer 已核过预算矩阵）。
+    - view 通道：登记时绑定原预算；pull/ack/release 只查已登记租约，不按预算
+      反查另一个操作。块 ACK 只推进游标；release 须带整份材料的持久记录。
     - ordinary 通道 run_request：完整材料生产者未接通的分支只产生错误 aux；
       arena 的结构校验及空 map 不等于状态恢复，不能发布 imported/activated。
       幂等：同 binding 已有 aux 重放原事实。准入：admit（序号/退役/预算登记/entry_uses_budget/
@@ -25,6 +20,7 @@ module T = Ccv_protocol.Types
 module S = Ccv_protocol.Strict_json
 module Registry = Pet_registry
 module Arena = Pet_checkpoint_arena
+module Product = Pet_checkpoint_product
 
 let get = function Ok value -> value | Error _ -> invalid_arg "pet_checkpoint_dispatch"
 let uint value = get (T.U.make value)
@@ -103,22 +99,14 @@ let base64_decode text =
   loop 0;
   Buffer.contents buffer
 
-(* —— 预算反查：按配对矩阵找到 transfer 所属预算 ——
-   T.checkpoint_input_budget / checkpoint_output_budget 的内部守卫已核对
-   operation/operation_seq/control/attempt 与 transfer id=artifact id，且
-   方向矩阵（上传=Source 通道允许 kind 集，下载=View 通道允许 kind 集）与
-   checkpoint.rs checkpoint_transfer 同表；返回 (metadata 上界, bundle 上界)。
-   无匹配 ⇒ None（配对不符）。 *)
-let find_transfer_budget ~(input : bool) (transfer : T.checkpoint_transfer) :
+(* 只有上传 begin 在操作建立前反查预算。下载使用生产时绑定的原预算。 *)
+let find_upload_budget (transfer : T.checkpoint_transfer) :
     (T.native_budget * (T.U.t * T.U.t)) option =
   Registry.with_tables (fun () ->
       let found = ref None in
       Registry.iter_budgets (fun budget ->
           if !found = None then
-            match
-              (if input then T.checkpoint_input_budget budget transfer
-               else T.checkpoint_output_budget budget transfer)
-            with
+            match T.checkpoint_input_budget budget transfer with
             | Some caps -> found := Some (budget, caps)
             | None -> ());
       !found)
@@ -133,7 +121,7 @@ let serve_upload (request : T.checkpoint_blob_request) : T.checkpoint_blob_reply
       (* operation_seq=0 是 Rust 侧显式拒绝的非法身份。 *)
       if T.U.get transfer.T.ct_operation_seq <= 0L then error T.invalid_input
       else
-        match find_transfer_budget ~input:true transfer with
+        match find_upload_budget transfer with
         | None -> error T.invalid_input
         | Some (budget, (metadata_cap, bundle_cap)) -> (
             let artifact = transfer.T.ct_artifact in
@@ -186,40 +174,23 @@ let serve_upload (request : T.checkpoint_blob_request) : T.checkpoint_blob_reply
 let serve_download (request : T.checkpoint_blob_request) : T.checkpoint_blob_reply =
   let header, view = T.checkpoint_blob_request_view request in
   let error code = T.checkpoint_blob_error header code T.not_admitted in
-  match view with
+  if not (match !boot_ref with Some boot -> T.header_matches_boot boot header | None -> false)
+  then error T.invalid_input
+  else match view with
   | T.BlobPullRequest (transfer, seq, offset, credit) -> (
-      if T.U.get transfer.T.ct_operation_seq <= 0L then error T.invalid_input
-      else
-        match find_transfer_budget ~input:false transfer with
-        | None -> error T.invalid_input
-        | Some (budget, _) -> (
-            match !boot_ref with
-            | None -> error T.invalid_input
-            | Some boot ->
-                if
-                  Registry.deadline_expired budget `Output
-                  || Int64.compare
-                       (T.U.get transfer.T.ct_artifact.T.artifact_bytes)
-                       (T.U.get (T.boot_view_quota boot)) > 0
-                then error T.invalid_input
-                else
-                  match
-                    Arena.pull_download transfer ~seq:(T.U.get seq)
-                      ~offset:(T.U.get offset) ~credit:(T.U.get credit)
-                  with
-                  | `Chunk (start, stop, text, eof) ->
-                      T.checkpoint_blob_result header
-                        (T.BlobChunkOut
-                           { transfer = transfer.T.ct_transfer; seq;
-                             offset = uint start; end_offset = uint stop;
-                             out_bytes = base64_encode text; out_end = eof })
-                  | `Retired next_offset ->
-                      T.checkpoint_blob_result header
-                        (T.BlobRetired
-                           { transfer = transfer.T.ct_transfer;
-                             next_offset = uint next_offset })
-                  | `Rejected -> error T.invalid_input
-                  | `Absent -> error T.unknown_operation))
+      match Arena.pull_download transfer ~seq:(T.U.get seq)
+              ~offset:(T.U.get offset) ~credit:(T.U.get credit) with
+      | `Chunk (start, stop, text, eof) ->
+          T.checkpoint_blob_result header
+            (T.BlobChunkOut { transfer = transfer.T.ct_transfer; seq;
+               offset = uint start; end_offset = uint stop;
+               out_bytes = base64_encode text; out_end = eof })
+      | `Retired next_offset ->
+          T.checkpoint_blob_result header
+            (T.BlobRetired { transfer = transfer.T.ct_transfer;
+               next_offset = uint next_offset })
+      | `Rejected -> error T.invalid_input
+      | `Absent -> error T.unknown_operation)
   | T.BlobAckRequest (transfer, operation, seq, end_offset, digest) -> (
       match
         Arena.ack_download transfer ~operation ~seq:(T.U.get seq)
@@ -243,9 +214,11 @@ let serve_download (request : T.checkpoint_blob_request) : T.checkpoint_blob_rep
 let serve_release (request : T.checkpoint_blob_request) : T.checkpoint_blob_reply =
   let header, view = T.checkpoint_blob_request_view request in
   let error code = T.checkpoint_blob_error header code T.not_admitted in
-  match view with
-  | T.BlobReleaseRequest (transfer, operation, _reason, _durable_record) -> (
-      match Arena.release_download transfer ~operation with
+  if not (match !boot_ref with Some boot -> T.header_matches_boot boot header | None -> false)
+  then error T.invalid_input
+  else match view with
+  | T.BlobReleaseRequest (transfer, operation, reason, Some record) -> (
+      match Arena.release_download transfer ~operation ~reason ~record with
       | `Released ->
           T.checkpoint_blob_result header
             (T.BlobReleased { transfer; rel_status = T.ReleasedStatus })
@@ -319,6 +292,41 @@ let budget_pairing_ok budget view =
       && (match args_attempt with
           | Some value -> T.Id.get attempt = T.Id.get value
           | None -> true))
+
+(* NC03 → NC04 私有提交口。只接真实生产器的 pair，不可从 wire 或上传字节
+   构造。外层可信编排负责登记/启动原操作与检查 stop、兼容性等生产前置；
+   ordinary stub 不调用这里。租约与终态在 Arena → Registry 锁序内同时可见。 *)
+let publish_export ~request (pair : Product.pair) =
+  match !boot_ref, T.native_request_view request with
+  | Some boot, T.CheckpointRequest (header, (T.EncodeCheckpoint args as view))
+    when T.header_matches_boot boot header ->
+      let binding = args.T.ee_binding in
+      let manifest = pair.manifest.transfer, pair.manifest.bytes in
+      let bundle = pair.bundle.transfer, pair.bundle.bytes in
+      if not (Arena.matches_download_bytes manifest && Arena.matches_download_bytes bundle) then
+        Error `Rejected
+      else
+        let terminal = T.make_checkpoint_terminal
+            (T.ExportedArtifacts (args, pair.manifest.transfer.ct_artifact,
+                                  pair.bundle.transfer.ct_artifact)) in
+        Arena.with_lock (fun () -> Registry.with_tables (fun () ->
+            match Registry.find_operation binding, Registry.find_budget (T.op_binding_budget binding) with
+            | Some op, Some budget
+              when op.state = Registry.Executing && op.aux = None && op.terminal = None
+                   && op.pending = None && not op.stop_requested
+                   && T.U.get (T.op_seq binding) > !Registry.retired_through
+                   && Pet_scope_lifecycle.admits ~binding
+                   && Product.matches_origin pair ~boot ~budget ~args
+                   && T.entry_uses_budget S.message_limits budget request
+                   && budget_pairing_ok budget view ->
+                (match Arena.open_export_locked ~boot ~budget ~manifest ~bundle with
+                 | `Opened ->
+                     op.aux <- Some terminal;
+                     op.state <- Registry.TerminalState;
+                     Ok terminal
+                 | (`Conflict | `Rejected | `Capacity) as error -> Error error)
+            | _ -> Error `Rejected))
+  | _ -> Error `Rejected
 
 (* 错误终态存 aux 并回复（重读/finish 走 aux 原事实）。 *)
 let error_publish header binding operation stage started =

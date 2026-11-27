@@ -21,7 +21,14 @@ type error =
   | Limit | Cutoff | Capture of Pet_checkpoint_export.failure | Marshal_failed of string
 
 type material = private { transfer : T.checkpoint_transfer; bytes : string }
-type pair = private { manifest : material; bundle : material }
+type pair = private {
+  manifest : material;
+  bundle : material;
+  origin : T.native_boot_binding * T.native_budget * T.args_checkpoint_export_encode;
+}
+
+val matches_origin : pair -> boot:T.native_boot_binding -> budget:T.native_budget ->
+  args:T.args_checkpoint_export_encode -> bool
 
 (* 生产适配器先核真实停稳/借用、IR18 当前性及已登记预算；仅将可信控制材料
    传入。调用方还须核组的 alias 闭包为空、逻辑文件/target 和读域来自同一

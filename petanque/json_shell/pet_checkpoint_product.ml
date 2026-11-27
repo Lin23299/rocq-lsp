@@ -19,7 +19,12 @@ type error =
   | Bad_binding | Bad_material | Unsupported_coverage | Incompatible
   | Limit | Cutoff | Capture of E.failure | Marshal_failed of string
 type material = { transfer : T.checkpoint_transfer; bytes : string }
-type pair = { manifest : material; bundle : material }
+type pair = { manifest : material; bundle : material;
+              origin : T.native_boot_binding * T.native_budget * T.args_checkpoint_export_encode }
+
+let matches_origin pair ~boot ~budget ~args =
+  let b, native_budget, a = pair.origin in
+  b = boot && T.budget_equal native_budget budget && a = args
 
 let ( let* ) = Result.bind
 let check b e = if b then Ok () else Error e
@@ -287,4 +292,4 @@ let encode ~boot ~budget ~request ~(args : T.args_checkpoint_export_encode)
   let* current = observe_current boot observe compat in
   let* () = check (current = observed) Incompatible in
   let* () = check_stop () in
-  Ok { manifest; bundle }
+  Ok { manifest; bundle; origin = (boot, budget, args) }
