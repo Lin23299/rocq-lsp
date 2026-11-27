@@ -110,9 +110,12 @@ let drop_nodes_after ~line ~source ~limit =
   let key = T.Id.get line in
   let kept =
     List.filter
-      (fun (_, stop, _, src) ->
-         T.Id.get src <> T.Id.get source
-         || Int64.compare stop limit <= 0)
+      (fun (_, stop, node, src) ->
+         (* 退役线上只有旧源已证前缀保留借用资格。续接脚本的局部
+            offset 即使相同也不是该源的前缀；同时撤销 Query/Inspect 索引。 *)
+         let retain = T.Id.get src = T.Id.get source && Int64.compare stop limit <= 0 in
+         if not retain then Hashtbl.remove step_nodes (T.Id.get node);
+         retain)
       ((match Hashtbl.find_opt node_records key with Some xs -> xs | None -> []))
   in
   Hashtbl.replace node_records key kept

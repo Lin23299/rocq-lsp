@@ -190,7 +190,14 @@ let check_sync ~upload ~send ~next_rpc =
     let response = send raw in
     (match T.decode_native_reply S.message_limits response with
      | Ok _ -> () | Error _ -> fail "invalid native reply: %s" response);
-    let result = Yojson.Safe.from_string response |> member "result" in
+    let reply = Yojson.Safe.from_string response in
+    if kind = "invalid_input" then begin
+      if member "kind" reply <> `String "protocol_error" ||
+         (reply |> member "error" |> member "code") <> `String kind then
+        fail "expected stale node rejection: %s" response;
+      reply
+    end else
+    let result = member "result" reply in
     if result = `Null || member "kind" result <> `String kind then fail "expected %s: %s" kind response;
     result in
   let start seq source method_ fields kind =
@@ -219,7 +226,7 @@ let check_sync ~upload ~send ~next_rpc =
   upload "edited" "Definition foo := 1.\nDefinition bar := 3.\n";
   let a = begin_line 1L "src-1" 0 in
   let kept = step a 1 1 in
-  ignore (step a 2 2);
+  let suffix = step a 2 2 in
   ignore (pull a 3 "terminal");
   let b = begin_line 2L "cont" 2 in
   let latest = step b 1 3 in
@@ -234,7 +241,13 @@ let check_sync ~upload ~send ~next_rpc =
      || (value |> member "last_valid" |> member "value") <> member "node" latest
      || member "entry_node" boundary <> member "node" kept
      || member "entry_offset" boundary <> `Int 20 then fail "wrong retained boundary: %s" (Yojson.Safe.to_string value);
-  print_endline "C4 native ACK/NN03 boundary passed"
+  let inspect seq fact kind = ignore (start seq "edited" "inspect" (Format.sprintf
+      {|"node":%s,"selector":{"kind":"toc"},"output_budget":"b-%Ld"|}
+      (Yojson.Safe.to_string (member "node" fact)) seq) kind) in
+  inspect 4L kept "aux_terminal";
+  inspect 5L latest "invalid_input";
+  inspect 6L suffix "invalid_input";
+  print_endline "C4 native ACK/NN03 boundary and post-sync inspect passed"
 
 let () =
   let sync = match Array.to_list Sys.argv with
