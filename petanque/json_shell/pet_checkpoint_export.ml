@@ -109,8 +109,10 @@ let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
     if seq = 0L then
       let* () = require (stop = 0L && Stdlib.Option.is_none next
         && Hashtbl.find_opt Registry.root_nodes (T.Id.get node) = Some line) Unavailable in
-      Ok { root = T.Id.get node; root_state = doc.root; source = T.Id.get op.source;
-           source_digest = digest; source_bytes = size; steps = Array.of_list acc }
+      let steps, infos = List.split acc in
+      Ok ({ root = T.Id.get node; root_state = doc.root; source = T.Id.get op.source;
+            source_digest = digest; source_bytes = size; steps = Array.of_list steps },
+          Array.of_list infos)
     else
       match Hashtbl.find_opt edges seq, Hashtbl.find_opt Registry.step_nodes (T.Id.get node) with
       | Some edge, Some (b, s, e)
@@ -128,15 +130,18 @@ let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
                     let step : packed_step =
                       { node = T.Id.get node; parent = T.Id.get edge.parent;
                         start = edge.start; stop; state; ast = ast.v } in
-                    walk (Int64.pred seq) edge.parent edge.start n.prev (step :: acc)
+                    walk (Int64.pred seq) edge.parent edge.start n.prev ((step, ast.ast_info) :: acc)
                 | _ -> Error Unavailable)
            | None -> Error Unavailable)
       | _ -> Error Unavailable
   in
   walk seq frontier stop None []
 
-let capture ~binding ~line ~revision ~frontier ~root_cap =
+let capture_with_symbols ~binding ~line ~revision ~frontier ~root_cap =
   Registry.with_tables (fun () -> capture_locked ~binding ~line ~revision ~frontier ~root_cap)
+
+let capture ~binding ~line ~revision ~frontier ~root_cap =
+  Result.map fst (capture_with_symbols ~binding ~line ~revision ~frontier ~root_cap)
 
 (* 只在 ordinary 串行点调用；不持账本锁运行 Marshal。整图一次编码，
    保留根与各步之间的 OCaml 共享，不含 doc/env/Registry。此私有格式

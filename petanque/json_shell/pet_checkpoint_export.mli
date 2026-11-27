@@ -31,6 +31,11 @@ val capture :
   binding:T.op_binding -> line:T.Id.t -> revision:int64 -> frontier:T.Id.t ->
   root_cap:int64 -> (prefix, failure) result
 
+(* 同一次采集读取各已 ACK 节点执行时记录的 AST 符号；不重新执行。 *)
+val capture_with_symbols :
+  binding:T.op_binding -> line:T.Id.t -> revision:int64 -> frontier:T.Id.t ->
+  root_cap:int64 -> (prefix * Lang.Ast.Info.t list option array, failure) result
+
 (* byte_cap 限制目标 buffer；should_stop 在普通执行线程检查取消/绝对期限，
    不保证 Marshal 中可中断。只有 [0, used) 是本地包；没有 wire loader。 *)
 val encode_prefix :

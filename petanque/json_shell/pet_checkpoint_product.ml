@@ -1,0 +1,290 @@
+(* NC02/03 的单线无别名材料生产器。依赖受信控制适配器，不从原生账本
+   或历史 ArtifactRef 自证暂停、兼容性或持久化。 *)
+module T = Ccv_protocol.Types
+module S = Ccv_protocol.Strict_json
+module E = Pet_checkpoint_export
+module G = Pet_checkpoint_graph
+module R = Pet_registry
+open Pet_checkpoint_format
+
+type covered_step = {
+  boundary : T.checkpoint_boundary;
+  node : T.Id.t;
+  cursor : T.U.t;
+  read_end : T.U.t;
+  saw_eof : bool;
+}
+type history = { rows : covered_step list; target : T.Id.t; logical_file : string }
+type error =
+  | Bad_binding | Bad_material | Unsupported_coverage | Incompatible
+  | Limit | Cutoff | Capture of E.failure | Marshal_failed of string
+type material = { transfer : T.checkpoint_transfer; bytes : string }
+type pair = { manifest : material; bundle : material }
+
+let ( let* ) = Result.bind
+let check b e = if b then Ok () else Error e
+let as_error e = Result.map_error (fun _ -> e)
+let u = T.U.get
+let uint n = match T.U.make n with Ok v -> v | Error _ -> invalid_arg "checkpoint uint"
+let size s = Int64.of_int (String.length s)
+let digest raw = T.Digest.make (S.sha256 raw) |> as_error Bad_material
+let exact kind (r : T.artifact_ref) raw =
+  let* () = check (r.artifact_kind = kind && u r.artifact_bytes = size raw && size raw > 0L)
+      Bad_material in
+  let* d = digest raw in
+  check (r.artifact_digest = d) Bad_material
+
+let seal ~budget ~binding ~control ~attempt label artifact_kind bytes =
+  let* artifact_digest = digest bytes in
+  let* artifact_id = T.Id.make (Printf.sprintf "ck-%Ld-%s" (u (T.op_seq binding)) label)
+    |> as_error Bad_binding in
+  let transfer : T.checkpoint_transfer = {
+    ct_transfer = artifact_id; ct_operation = T.op_binding_operation binding;
+    ct_operation_seq = T.op_seq binding; ct_control = control; ct_attempt = attempt;
+    ct_artifact = { artifact_id; artifact_digest; artifact_bytes = uint (size bytes); artifact_kind } } in
+  let* () = match T.checkpoint_output_budget budget transfer with
+    | Some (metadata, bundle) ->
+        check (size bytes > 0L && size bytes <= u (if artifact_kind = T.CkBundle then bundle else metadata)) Limit
+    | None -> Error Bad_binding in
+  Ok { transfer; bytes }
+
+type caps = { metadata : int64; bundle : int64; roots : int64; output : int64 }
+
+let admit ~boot ~budget ~request ~matches ~control ~attempt =
+  let* () = check (matches (T.native_request_view request)
+                  && T.entry_uses_budget S.message_limits budget request
+                  && T.budget_for_checkpoint_entry boot budget) Bad_binding in
+  match T.checkpoint_budget_binding budget with
+  | Some (c, a, m, b, r) when c = control && a = attempt ->
+      Ok { metadata = u m; bundle = u b; roots = u r;
+           output = min (u (T.boot_view_quota boot)) (u (T.budget_output_bytes budget)) }
+  | _ -> Error Bad_binding
+
+let check_sizes cap raws =
+  let rec loop remaining = function
+    | [] -> Ok remaining
+    | raw :: rest when size raw <= remaining -> loop (Int64.sub remaining (size raw)) rest
+    | _ -> Error Limit in
+  loop cap raws
+
+let stopped budget cancelled () =
+  check (not (cancelled () || R.deadline_expired budget `Execution
+                           || R.deadline_expired budget `Output)) Cutoff
+
+let observe_current boot observe compatibility =
+  match observe () with
+  | Some (o : T.loaded_artifact_observation)
+    when o.lao_complete && o.lao_instance_id = T.boot_instance boot
+         && o.lao_backend_epoch = T.boot_backend_epoch boot
+         && T.checkpoint_observation_matches compatibility o -> Ok o
+  | _ -> Error Incompatible
+
+let compatibility boot observe reference raw =
+  let* () = exact T.CkCompatibility reference raw in
+  let* c = T.decode_checkpoint_compatibility S.message_limits raw |> as_error Bad_material in
+  let* o = observe_current boot observe c in
+  Ok (c, o)
+
+type captured = {
+  path : T.checkpoint_path_snapshot;
+  prefix : E.prefix;
+  symbols : Lang.Ast.Info.t list option array;
+  source : T.checkpoint_source_identity;
+  nodes : T.checkpoint_node_meta list;
+  boundaries : T.checkpoint_boundary_row list;
+}
+
+let capture ~boot ~binding ~group ~group_id ~history ~root_cap =
+  let context, scope, env = T.op_binding_line_owner binding in
+  let* () = check (group.T.cg_group_id = group_id && group.cg_context = context
+    && group.cg_native_scope = scope && group.cg_environment = env
+    && group.cg_instance = T.boot_instance boot && group.cg_backend_epoch = T.boot_backend_epoch boot)
+      Bad_binding in
+  let* (path, line, revision) = match group.cg_paths, group.cg_line_bindings with
+    | [path], [line] ->
+        let lineage, line, revision = T.checkpoint_line_identity line in
+        if path.cps_lineage = lineage && path.cps_environment = env
+           && path.cps_source = T.op_binding_source binding then Ok (path, line, revision)
+        else Error Bad_binding
+    | _ -> Error Unsupported_coverage in
+  let* frontier = match history.rows with
+    | { boundary = T.CbEntry entry; _ } :: _ when entry = path.cps_lineage ->
+        (match List.rev history.rows with
+         | r :: _ when r.boundary = path.cps_frontier -> Ok r.node
+         | _ -> Error Unsupported_coverage)
+    | _ -> Error Unsupported_coverage in
+  let* () = check (List.map (fun r -> r.boundary) history.rows = path.cps_boundaries)
+      Unsupported_coverage in
+  (* 仅支持入口之前没有实执行句子的已采用路径。无字节范围的 VM/bootstrap
+     起点不冒充源节点：第一个实执行 Entry 是本投影的图根。 *)
+  let* (prefix, symbols) = E.capture_with_symbols ~binding ~line ~revision:(u revision)
+      ~frontier ~root_cap |> Result.map_error (fun e -> Capture e) in
+  let* () = check (List.length history.rows = Array.length prefix.steps) Unsupported_coverage in
+  let source_id = path.cps_source in
+  let* hash = T.Digest.make prefix.source_digest |> as_error Bad_material in
+  let source : T.checkpoint_source_identity =
+    { csi_source = source_id; csi_digest = hash; csi_bytes = uint (Int64.of_int prefix.source_bytes) } in
+  let seen = Hashtbl.create 17 in
+  let rec rows i nodes boundaries = function
+    | [] -> Ok (List.rev nodes, List.rev boundaries)
+    | row :: rest ->
+        let step = prefix.steps.(i) in
+        let valid_boundary = match i, row.boundary with
+          | 0, T.CbEntry l -> l = path.cps_lineage
+          | _, T.CbStep (l, _) -> i > 0 && l = path.cps_lineage
+          | _ -> false in
+        let* () = check (valid_boundary && not (Hashtbl.mem seen row.boundary)
+          && T.Id.get row.node = step.node && u row.cursor = step.stop
+          && u row.read_end <= u source.csi_bytes && u row.cursor <= u row.read_end
+          && (not row.saw_eof || row.read_end = row.cursor)) Unsupported_coverage in
+        Hashtbl.add seen row.boundary ();
+        let index = uint (Int64.of_int i) in
+        let node : T.checkpoint_node_meta = {
+          cnm_index = index; cnm_old_node = row.node;
+          cnm_parent = (if i = 0 then T.KNotApplicable else T.KKnown (uint (Int64.of_int (i - 1))));
+          cnm_source = source_id; cnm_start = uint step.start; cnm_end = uint step.stop;
+          cnm_cursor = row.cursor; cnm_read_end = row.read_end; cnm_saw_eof = row.saw_eof } in
+        let boundary : T.checkpoint_boundary_row = { cbr_boundary = row.boundary; cbr_node_index = index } in
+        rows (i + 1) (node :: nodes) (boundary :: boundaries) rest in
+  let* nodes, boundaries = rows 0 [] [] history.rows in
+  Ok { path; prefix; symbols; source; nodes; boundaries }
+
+let capture_for boot binding group group_id history caps =
+  capture ~boot ~binding ~group ~group_id ~history ~root_cap:caps.roots
+
+let requirements_match (c : captured) (r : T.checkpoint_requirements) =
+  r.cr_required_sources = [c.source.csi_source] && r.cr_source_descriptors = [c.source]
+  && r.cr_alias_facts = [] && r.cr_nodes = c.nodes && r.cr_boundaries = c.boundaries
+
+let collect ~boot ~budget ~request ~(args : T.args_checkpoint_export_collect)
+    ~selection_bytes ~compatibility_bytes ~observe ~history ~cancelled =
+  let binding = args.ec_binding in
+  let* caps = admit ~boot ~budget ~request ~control:args.ec_control ~attempt:args.ec_attempt
+      ~matches:(function T.CheckpointRequest (h, T.CollectCheckpoint a) ->
+          T.header_matches_boot boot h && a = args | _ -> false) in
+  let check_stop = stopped budget cancelled in
+  let* () = check_stop () in
+  let* remaining = check_sizes caps.metadata [selection_bytes; compatibility_bytes] in
+  let* () = exact T.CkSelection args.selection selection_bytes in
+  let* selection = T.decode_checkpoint_selection S.message_limits selection_bytes |> as_error Bad_material in
+  let* group = match T.checkpoint_selected_group selection ~control:args.ec_control ~group:args.ec_group with
+    | Some g -> Ok g | None -> Error Bad_binding in
+  let* compat, observed = compatibility boot observe args.ec_compatibility compatibility_bytes in
+  let* c = capture_for boot binding group args.ec_group history caps in
+  let requirements : T.checkpoint_requirements = {
+    cr_selection = args.selection; cr_group = args.ec_group;
+    cr_collect_operation = T.op_binding_operation binding; cr_instance = T.boot_instance boot;
+    cr_backend_epoch = T.boot_backend_epoch boot; cr_manager_epoch = T.boot_manager_epoch boot;
+    cr_environment = group.cg_environment; cr_required_sources = [c.source.csi_source];
+    cr_source_descriptors = [c.source]; cr_alias_facts = []; cr_nodes = c.nodes;
+    cr_boundaries = c.boundaries } in
+  let* () = G.validate_requirements requirements |> as_error Unsupported_coverage in
+  let* raw = T.encode_checkpoint_requirements S.message_limits requirements |> as_error Bad_material in
+  let* _ = check_sizes (min remaining caps.output) [raw] in
+  let* material = seal ~budget ~binding ~control:args.ec_control ~attempt:args.ec_attempt
+      "requirements" T.CkRequirements raw in
+  let* current = observe_current boot observe compat in
+  let* () = check (current = observed) Incompatible in
+  let* () = check_stop () in
+  Ok material
+
+let doc_toc (c : captured) ~limit =
+  let source = c.prefix.source and remaining = ref limit and index = ref 0 and result = ref [] in
+  let rec emit node_index parent (info : Lang.Ast.Info.t) =
+    let open Lang in
+    let* parent = match info.name.v with
+      | None -> Ok parent
+      | Some name ->
+          let start = info.range.start.offset and end_ = info.range.end_.offset in
+          let cost = Int64.add 32L (size name) in
+          let step = c.prefix.steps.(node_index) in
+          let parent_index, nested = match parent with
+            | None -> None, true
+            | Some (index, parent_start, parent_end) ->
+                Some index, parent_start <= start && end_ <= parent_end in
+          let* () = check (cost <= !remaining) Limit in
+          let* () = check (Int64.of_int start >= step.start && start < end_
+                           && Int64.of_int end_ <= step.stop && nested)
+              Unsupported_coverage in
+          remaining := Int64.sub !remaining cost;
+          result := { source; name; kind = string_of_int info.kind; parent = parent_index;
+                      node_index; start; end_ } :: !result;
+          incr index;
+          Ok (Some (!index - 1, start, end_)) in
+    emit_all node_index parent (Stdlib.Option.value ~default:[] info.children)
+  and emit_all i parent = function
+    | [] -> Ok ()
+    | x :: xs -> let* () = emit i parent x in emit_all i parent xs in
+  let rec loop i =
+    if i = Array.length c.symbols then Ok (Array.of_list (List.rev !result))
+    else let* () = emit_all i None (Stdlib.Option.value ~default:[] c.symbols.(i)) in loop (i + 1) in
+  loop 0
+
+let pack ~limit ~bundle_cap ~should_stop ~(history : history) ~captured:c manifest_bytes =
+  let* () = check (bundle_cap > 0L && bundle_cap <= Int64.of_int Sys.max_string_length) Limit in
+  let* () = check (size history.logical_file <= limit
+      && List.for_all (fun part -> part <> "" && part <> "." && part <> ".."
+           && not (String.contains part '\\' || String.contains part '\000'))
+         (String.split_on_char '/' history.logical_file)) Unsupported_coverage in
+  let* toc = doc_toc c ~limit:(Int64.sub limit (size history.logical_file)) in
+  let* () = check (Array.exists (fun entry -> entry.node_index = 0) toc) Unsupported_coverage in
+  let nodes = Array.mapi (fun meta_index (s : E.packed_step) ->
+      { state = s.state; ast = Some s.ast; loc = Coq.Ast.loc s.ast; meta_index }) c.prefix.steps in
+  let indices = Array.init (Array.length nodes) Fun.id in
+  let lines = [|{ lineage = T.Id.get c.path.cps_lineage; target = T.Id.get history.target;
+                 path_revision = u c.path.cps_path_revision; boundary_node_indices = indices }|] in
+  let docs = [|{ logical_file = history.logical_file; source_ids = [|c.prefix.source|];
+                node_indices = indices; toc; aliases = [||] }|] in
+  Pet_checkpoint_format.encode ~capacity:bundle_cap ~should_stop ~manifest_bytes ~nodes ~lines ~docs
+  |> Result.map_error (function
+      | Pet_checkpoint_format.Limit -> Limit
+      | Pet_checkpoint_format.Cutoff -> Cutoff
+      | Pet_checkpoint_format.Marshal_failed reason -> Marshal_failed reason)
+
+let encode ~boot ~budget ~request ~(args : T.args_checkpoint_export_encode)
+    ~plan_bytes ~requirements_bytes ~compatibility_bytes ~observe ~history ~cancelled
+    ~marshal_working_bytes =
+  let binding = args.ee_binding in
+  let* caps = admit ~boot ~budget ~request ~control:args.ee_control ~attempt:args.ee_attempt
+      ~matches:(function T.CheckpointRequest (h, T.EncodeCheckpoint a) ->
+          T.header_matches_boot boot h && a = args | _ -> false) in
+  let check_stop = stopped budget cancelled in
+  let* () = check_stop () in
+  let* remaining = check_sizes caps.metadata [plan_bytes; requirements_bytes; compatibility_bytes] in
+  let* () = exact T.CkPlan args.plan plan_bytes in
+  let* () = exact T.CkRequirements args.requirements requirements_bytes in
+  let* plan = T.decode_scope_checkpoint_plan S.message_limits plan_bytes |> as_error Bad_material in
+  let* req = T.decode_checkpoint_requirements S.message_limits requirements_bytes |> as_error Bad_material in
+  let* (control, group, selection, refs, sources) = match T.checkpoint_plan_group plan ~group:args.ee_group with
+    | Some x -> Ok x | None -> Error Bad_binding in
+  let* () = check (args.ee_control = control && req.cr_selection = selection
+      && List.length (List.filter (( = ) args.requirements) refs) = 1
+      && req.cr_group = group.cg_group_id && req.cr_instance = T.boot_instance boot
+      && req.cr_backend_epoch = T.boot_backend_epoch boot && req.cr_manager_epoch = T.boot_manager_epoch boot
+      && req.cr_environment = group.cg_environment && req.cr_collect_operation <> T.op_binding_operation binding)
+      Bad_binding in
+  let* compat, observed = compatibility boot observe args.ee_compatibility compatibility_bytes in
+  let* c = capture_for boot binding group args.ee_group history caps in
+  let* () = check (requirements_match c req && List.mem c.source.csi_source sources) Bad_material in
+  let manifest : T.checkpoint_coverage_manifest = {
+    ccm_plan = args.plan; ccm_group = args.ee_group; ccm_export_operation = T.op_binding_operation binding;
+    ccm_instance = T.boot_instance boot; ccm_backend_epoch = T.boot_backend_epoch boot;
+    ccm_manager_epoch = T.boot_manager_epoch boot; ccm_environment = group.cg_environment;
+    ccm_compatibility = args.ee_compatibility; ccm_requirements = args.requirements;
+    ccm_source_descriptors = [c.source]; ccm_nodes = c.nodes; ccm_boundaries = c.boundaries } in
+  let* () = G.validate_manifest ~max_bytes:caps.metadata manifest |> as_error Bad_material in
+  let* raw = T.encode_checkpoint_coverage_manifest S.message_limits manifest |> as_error Bad_material in
+  let* _ = check_sizes remaining [raw] in
+  let* output_remaining = check_sizes caps.output [raw] in
+  (* 本地封存字符串会与目标缓冲同时存在。另需调用方按 ND04 独立承担
+     Marshal 内部共享表、当前对象图与元数据的工作内存。 *)
+  let bundle_cap = min (Int64.div marshal_working_bytes 2L) (min output_remaining caps.bundle) in
+  let* bytes = pack ~limit:caps.metadata ~bundle_cap
+      ~should_stop:(fun () -> Result.is_error (check_stop ())) ~history ~captured:c raw in
+  let seal = seal ~budget ~binding ~control:args.ee_control ~attempt:args.ee_attempt in
+  let* manifest = seal "manifest" T.CkManifest raw in
+  let* bundle = seal "bundle" T.CkBundle bytes in
+  let* current = observe_current boot observe compat in
+  let* () = check (current = observed) Incompatible in
+  let* () = check_stop () in
+  Ok { manifest; bundle }

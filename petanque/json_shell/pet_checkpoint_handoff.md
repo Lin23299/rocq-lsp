@@ -8,6 +8,14 @@
 
 ordinary 上 observe/collect/encode 都仍是未开始的错误终态。import/activate 也已切断旧空 map 成功发布；Arena 的结构检查不能充当导入状态探测。原 request/budget 配对仍然必须通过，错误终态按原 binding 重放，不推断任何 proof 操作停稳。
 
+## rmcp-13 正式导出材料生产边界（续 `5095b57`）
+
+- `Pet_checkpoint_product.collect/encode` 是 NC02/03 的进程内交接口，使用现有 typed request/budget、PS34 selection、PS26 plan 和 requirements 的原字节，逐对象核 kind/长度/SHA-256，并调用现有 IR18 字段比较。把可信历史逐行与真实已 ACK 的原生节点交叉核对，encode 重新采集并与 requirements 对账。只支持无别名、单线、首个实执行节点即采用 Entry 的连续覆盖；无 AST/字节范围的 bootstrap 不写成 manifest 节点。TOC 来自捕获节点执行时的 AST 符号，区间/父行不合法则拒绝。
+- `Pet_checkpoint_format` 按 §9.2 生成 v1 布局，一次有界 `Marshal.to_buffer []`，在包内嵌入逐字节同一份规范 manifest。生产接口输出不可变 requirements 或 manifest/bundle 对，每份含真实字节以及绑定 operation/seq/control/attempt 的 `checkpoint_transfer`（内含 `ArtifactRef`），经过输出矩阵；支持以此原样登记 NC04 下载材料。编码预算含目标缓冲与封存副本，调用方仍须给共享表和对象图留实际内存额度。没有落盘、打开下载租约或发布成功终态。
+- **接入所需输入**：M2/PS34 提供原 control/attempt 已停稳并排空借用的事实；可信历史适配器须提供已采用 Entry/Step → native Node 的冻结关联、真实 `cursor/read_end/saw_eof`、逻辑文件与 target、无别名证明。请合同 owner 确认源无跨度的 bootstrap 在该窄切片中可排除（首个实执行 Entry 作根）；若需要额外 support roots，先明确它们的 v1 表示，不能填假区间。IR18/NC01 须供应当前完整 observation 与实际 compatibility 原字节。本树目前无此生产者，因此普通路由继续拒绝，不让调用方自填 `complete` 或用测试向量替代。
+- **从本交接口到 Qed 的联调顺序**：接入上述可信输入与已授 ND04 额度 → 原子登记 NC04 输出租约与原 export 回执 → Driver 完整校验并由 PS02/PS27 持久封存 → 保核原热 owner 退役时序 → PS29/IR21 在新 Pet 预加载，IR19 后 PS36 准入 → NC06/07 按已验 v1 字节实际探测根并构建新映射 → PS30/NC08/PS31 后续证。尚无一次真实 PS27 封存或正式新实例载入可报告。
+- 定向验证新 target `checkpoint_format_probe.exe`（`rocq90`、本树 `_build`、全机锁、`-j 1`）：从真实 Rocq 定义节点用同一个 v1 写入器生成 **1,104,110 字节**，核了包内规范 manifest 原字节、TOC、输出有效长度、共享和缓冲/截止拒绝。引用只用于 codec 测试，不生成许可或发布制品；已有同进程和跨进程恢复证据未重跑。
+
 ## 接正式生产者所需输入及候选来源
 
 | 缺口 | 需对齐的输入与候选来源 |
