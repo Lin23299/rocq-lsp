@@ -640,6 +640,8 @@ let pull_one header (op : Registry.operation) =
        with_tables (fun () ->
            Hashtbl.replace Registry.consumed_spans (T.Id.get op.line) (node, op.cursor, T.U.get next_cursor);
            Hashtbl.replace Registry.step_nodes (T.Id.get node) (op.binding, T.U.get seq, T.U.get next_cursor);
+           Registry.remember_node ~line:op.line ~start:op.cursor
+             ~stop:(T.U.get next_cursor) ~node ~source:op.source;
            op.doc <- Some doc; op.parent <- node; op.cursor <- T.U.get next_cursor;
           op.pending <- Some r;
           match Registry.find_line op.line with
