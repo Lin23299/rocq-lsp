@@ -15,7 +15,7 @@ type attempt = {
   binding : T.op_binding;
   old_env : T.Id.t;
   new_env : T.Id.t;
-  publication : T.Id.t;
+  publication : T.refresh_origin;
 }
 
 let lock = Mutex.create ()
