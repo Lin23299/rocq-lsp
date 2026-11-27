@@ -88,6 +88,8 @@ let file_bindings : (string, string) Hashtbl.t = Hashtbl.create 7
 
 (* 冷定位建立的是 context 第一版，line 则从零开始。前缀 ACK 只推进线。 *)
 let cold_contexts : (string, unit) Hashtbl.t = Hashtbl.create 7
+let theorem_prefixes : (string, string * T.Id.t * T.Id.t) Hashtbl.t = Hashtbl.create 7
+let consumed_spans : (string, T.Id.t * int64 * int64) Hashtbl.t = Hashtbl.create 7
 let seed_cold_context context = Hashtbl.replace cold_contexts (T.Id.get context) ()
 let initial_context_revision context ~line_revision =
   if Hashtbl.mem cold_contexts (T.Id.get context) then 1L else line_revision
@@ -107,6 +109,8 @@ let init () =
   Hashtbl.reset lines;
   Hashtbl.reset file_bindings;
   Hashtbl.reset cold_contexts;
+  Hashtbl.reset theorem_prefixes;
+  Hashtbl.reset consumed_spans;
   operations := [];
   highest_seen := 0L;
   retired_through := 0L;

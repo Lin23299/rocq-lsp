@@ -579,7 +579,7 @@ let advance_line_group (op : Registry.operation) : (T.Id.t * T.U.t) option =
       Some (group_id, uint next)
   | _ -> None
 
-let pull header (op : Registry.operation) =
+let pull_one header (op : Registry.operation) =
   (* 普通可取消 token：本 fork 的 create_atomic 是不可 set 的原子段，
      会完全关闭控制通道取消；跨线程 set 由 bool ref 后端天然支持。
      token 与 Executing 标记先入账本再执行。 *)
@@ -636,8 +636,9 @@ let pull header (op : Registry.operation) =
           ~base_revision:(uint op.line_revision) ~step_seq:seq in
       (* 线表同步（spec §1.1）：成功步进后 frontier 推进到新节点，前沿 state =
          所执行节点的真实 state（续接 / fork 的执行起点）。 *)
-      with_tables (fun () ->
-          op.doc <- Some doc; op.parent <- node; op.cursor <- T.U.get next_cursor;
+       with_tables (fun () ->
+           Hashtbl.replace Registry.consumed_spans (T.Id.get op.line) (node, op.cursor, T.U.get next_cursor);
+           op.doc <- Some doc; op.parent <- node; op.cursor <- T.U.get next_cursor;
           op.pending <- Some r;
           match Registry.find_line op.line with
           | Some line_state ->
@@ -645,6 +646,27 @@ let pull header (op : Registry.operation) =
               line_state.frontier_state <- Some state
           | None -> ());
       T.receipt_reply header r
+
+let theorem_at_cursor doc name cursor =
+  match Lang.Compat.String.Map.find_opt name doc.Fleche.Doc.toc with
+  | Some node -> (Fleche.Doc.Node.range node).end_.offset = Int64.to_int cursor
+      && (match Coq.State.lemmas ~st:node.state with Some _ -> true | None -> false)
+      && not (List.exists Lang.Diagnostic.is_error (Fleche.Doc.Node.diags node))
+  | None -> false
+
+let pull header (op : Registry.operation) =
+  (* 上一步已 ACK 才能再次 pull。声明的真实节点成为当前前沿时，返回目标回执，不再执行 Proof/Qed。 *)
+  match with_tables (fun () ->
+      let key = T.Id.get op.line in
+      match Hashtbl.find_opt Registry.theorem_prefixes key, op.doc with
+      | Some (name, target, source), Some doc when T.Id.get source = T.Id.get op.source
+          && op.pending = None && op.acked_through > 0L && theorem_at_cursor doc name op.cursor ->
+          let record = T.make_prefix_reached op.binding (uint (Int64.succ op.acked_through))
+              ~target ~acked_through:(uint op.acked_through) ~cursor:(uint op.cursor) in
+          op.terminal <- Some record; Hashtbl.remove Registry.theorem_prefixes key; Some record
+      | _ -> None) with
+  | Some record -> T.terminal_reply header record
+  | None -> pull_one header op
 
 (* —— 内联 locate/fork/select 辅助（spec §1.1）—— *)
 
@@ -724,7 +746,7 @@ let mint_cold_line context_id =
   in
   free 0
 
-let cold_locate header binding request file relative_file target =
+let cold_locate header binding request file relative_file target logical_target =
   let reject code = T.make_protocol_error header code T.not_admitted T.fact_unknown in
   (* 环境关联：binding.environment 与本操作预算登记的环境一致（entry_uses_budget
      已核 binding↔budget；此处显式复核，失败即「文件或环境关联失败拒绝」）。 *)
@@ -794,6 +816,8 @@ let cold_locate header binding request file relative_file target =
                      Registry.register_line line_id ~revision:0L ~frontier:root_node
                        ~frontier_state:None ~group:None ~kind:Registry.Mainline;
                      Registry.seed_cold_context context_id;
+                     (match target with T.Theorem name -> Hashtbl.replace Registry.theorem_prefixes line_key
+                         (T.Text.get name, logical_target, T.op_binding_source binding) | _ -> ());
                     let outcome =
                       match target with
                       | T.Root -> T.LocatedRoot
@@ -1036,7 +1060,7 @@ let step_reply ~request request_view =
                            而是用绑定的 file/relative_file + 已封存 B.source 字节 +
                            当前环境建立受限初始化根；未到目标返回 NeedsPrefix，
                            之后由 Manager 沿原预算推进（D01/PS05）。 *)
-                        cold_locate header binding request file relative_file target
+                         cold_locate header binding request file relative_file target logical_target
                     | Some (line_key, line_state, context_op) ->
                         let context_id =
                           match T.op_binding_line_owner context_op.binding with
@@ -1112,7 +1136,11 @@ let step_reply ~request request_view =
                             match last None doc.Fleche.Doc.nodes with
                             | Some node when (Fleche.Doc.Node.range node).end_.offset = cursor_int ->
                                 let r = Fleche.Doc.Node.range node in
-                                Some (r.start.offset, cursor_int)
+                                 (match Hashtbl.find_opt Registry.consumed_spans line_key with
+                                  | Some (node_id, start, stop) when T.Id.get node_id = T.Id.get line_state.frontier
+                                      && stop = context_op.cursor && Int64.to_int start <= r.start.offset ->
+                                      Some (Int64.to_int start, cursor_int)
+                                  | _ -> None)
                             | _ -> None
                           in
                           let located_boundary doc =
@@ -1139,7 +1167,9 @@ let step_reply ~request request_view =
                                       | T.Theorem name ->
                                           let open Lang.Compat.String.Map in
                                           (match find_opt (T.Text.get name) doc.Fleche.Doc.toc with
-                                           | Some _ -> `Done located
+                                            | Some _ when theorem_at_cursor doc (T.Text.get name) context_op.cursor
+                                                && frontier_command doc <> None -> `Done located
+                                            | Some _ -> `Rejected
                                            | None -> needs_prefix ())
                                       | T.Position (line, character) ->
                                           let l = Int64.to_int (T.U.get line)
