@@ -25,6 +25,18 @@ val snapshot : unit -> observation
 (* init_kernel 在 Coq 初始化返回后调用一次，划分初始化步骤与运行期加载。 *)
 val mark_init_done : unit -> unit
 
+(* 根边界：在建根点（Shell.make_doc 返回且 completed 非 Failed）调用；实例级只升一次，
+   之后的文档 / 文档内容触发的额外插件加载不重标。 *)
+val mark_root_boundary : unit -> unit
+
+(* NC01 root_loads 的值：0 = 实例没有初始化根；≥ 3 = 边界时点 Dynamic 条目的 ordinal 上界
+   （embedded 身份项占 0..2）。 *)
+val root_loads_bound : unit -> int64
+
+(* 当前 ledger 里 Dynamic 条目的 ordinal 上界（与 root_loads_bound 同一计法；init 未标记 ⇒ None）。
+   供探针核对「边界之后的加载不重标」。 *)
+val dynamic_count : unit -> int64 option
+
 (* IR18 共享 LoadedArtifactObservation 的原生投影（NC01）：字段全部来自当前
    进程真实运行时事实、本 ledger 与 boot 平台；ledger 溢出、init 未标记、
    任一已加载文件或自身可执行容器身份读不到 ⇒ None（不完整，消费者不得

@@ -377,7 +377,10 @@ let bootstrap_root () =
             let doc = Shell.make_doc ~token:(Coq.Limits.create_atomic ()) ~uri ~raw:"" in
             (match doc.Fleche.Doc.completed with
              | Fleche.Doc.Completion.Failed _ -> None
-             | _ -> Some doc.Fleche.Doc.root)
+             | _ ->
+                 (* 受限初始化根建成（空文档、doc_init 已完成）：observe 路径的建根点。 *)
+                 O.mark_root_boundary ();
+                 Some doc.Fleche.Doc.root)
       in
       bootstrap_cache := created;
       created

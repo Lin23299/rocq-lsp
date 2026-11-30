@@ -65,6 +65,33 @@ let load_plugin = Coq.Loader.plugin_handler (Some load_packages)
 (* init_kernel 在 Coq 初始化返回后调用一次。 *)
 let mark_init_done () = init_end := Some (List.length !events)
 
+(* 根边界（NC01 root_loads 的生产事实）：实例第一份文档的 doc_init 完成那一刻已完成的
+   Dynamic 加载条目数，按 NC01 loads 的 ordinal 计——embedded 三项占 0..2、Dynamic 从 3
+   起，所以有根时值 ≥ 3（3 = 有根但 doc_init 没有新增任何 Dynamic 加载）。None = 实例
+   尚未建初始化根（NC01 写 0，与 3 区分）。只在建根点（Shell.make_doc 返回、completed 非
+   Failed；此时 doc_init 已同步完成、正文 nodes=[] 一句未执行）调用；实例级只升一次，
+   之后的文档、文档内容触发的 Declare ML Module 都不重标。与 dynamic_plugins 同一判据
+   （成功的 Coq_module / Findlib_file 事件），但不读文件。 *)
+let root_loads = ref None
+
+let dynamic_count () =
+  match !init_end with
+  | None -> None
+  | Some init_end ->
+      let total = List.length !events in
+      let rec go count = function
+        | [] -> Some count
+        | { call = Coq_module _; returned = true; _ } :: rest
+        | { call = Findlib_file _; returned = true; _ } :: rest -> go (Int64.succ count) rest
+        | _ :: rest -> go count rest
+      in
+      go 3L (List.filteri (fun index _ -> index < total - init_end) !events)
+
+let mark_root_boundary () =
+  if Stdlib.Option.is_none !root_loads then root_loads := dynamic_count ()
+
+let root_loads_bound () = match !root_loads with Some count -> count | None -> 0L
+
 let snapshot () =
   { ocaml_version = Sys.ocaml_version; word_size = Sys.word_size;
     big_endian = Sys.big_endian; backend = Sys.backend_type;

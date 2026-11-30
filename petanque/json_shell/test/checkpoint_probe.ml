@@ -311,7 +311,9 @@ let init ?architecture () =
   let doc = Shell.make_doc ~token:(Coq.Limits.create_atomic ()) ~uri ~raw:"" in
   (match doc.completed with
    | Fleche.Doc.Completion.Failed _ -> failwith "checkpoint bootstrap failed"
-   | _ -> ());
+   | _ ->
+       (* 探针自己扮演 bootstrap_root（dispatch 的受限初始化根）：建根点紧跟 make_doc。 *)
+       O.mark_root_boundary ());
   boot_binding
 
 let loaded ~boot () = O.loaded ~boot ~capabilities:A.wired_capabilities ()
@@ -363,6 +365,12 @@ let end_scope op scope_name =
 (* —— 导出侧（原进程）—— *)
 let run_parent () =
   let boot_binding = init () in
+  (* S5 根边界（NC01 root_loads 的生产事实）：init 的 bootstrap 空文档已建根 ⇒ 值 ≥ 3，
+     且等于那一刻 Dynamic 条目的 ordinal 上界。 *)
+  let bound0 = O.root_loads_bound () in
+  require "S5 root boundary recorded at the bootstrap root" (bound0 >= 3L);
+  require "S5 root boundary equals the dynamic ordinal bound at that point"
+    (O.dynamic_count () = Some bound0);
   let source_digest = S.sha256 script in
   upload_source "src" script;
   let begin_args b = Printf.sprintf {|{"binding":%s,"line":"line","expected_revision":0,"edit":{"kind":"append"},"script_source":"src"}|} b in
@@ -397,6 +405,11 @@ let run_parent () =
   require "root limit includes init" (E.capture ~binding:b ~line:(id "line") ~revision ~frontier:(id (str (member "node" second))) ~root_cap:2L = Error E.Limit);
   (* 第三步：带标记的 idtac——免重放判据的真实消息来源。 *)
   let three, _ = pull 3 in
+  (* S5 续：已有文档的步进不新增 Dynamic 加载 ⇒ 边界不变。文档内容触发的加载
+     （Require Import Lia ⇒ micromega 插件）会改变本实例的插件集，放到独立子进程
+     --root-boundary-child 里核对（不污染下面 IR19 用的本实例观测）。 *)
+  require "S5 root boundary unchanged after stepping the first document"
+    (O.root_loads_bound () = bound0 && O.dynamic_count () = Some bound0);
   let revision = ack bound 3 three in
   let p = get "ACKed capture with marker"
       (E.capture ~binding:b ~line:(id "line") ~revision ~frontier:(id "node-1-3") ~root_cap:8L) in
@@ -568,6 +581,7 @@ let run_parent () =
         require ("fresh Pet child " ^ String.concat " " args ^ " failed") (status = Unix.WEXITED 0) in
   spawn ["--restore-child"; dir; "wrong-platform"];
   spawn ["--restore-child"; dir; "happy"];
+  spawn ["--root-boundary-child"];
   List.iter (fun f -> Sys.remove (Filename.concat dir f))
     ["record.json"; S.sha256 manifest_bytes; S.sha256 bundle_bytes; S.sha256 plan_bytes;
      S.sha256 requirements_bytes; S.sha256 compatibility_bytes; S.sha256 script];
@@ -934,8 +948,39 @@ let restore_child dir mode =
   Printf.printf "fresh process %d: restored %d roots from disk (frontier at byte %d), refused 6 bad imports / 2 bad activations, continued exact I. and Qed. to EOF, kernel theorem verified; line released with its owner and same id refused\n%!"
     (Unix.getpid ()) (Array.length restored.Restore.nodes) frontier_end
 
+(* S5 负例（独立进程）：bootstrap 根建边界 ⇒ 值 ≥ 3 = 当时的 Dynamic 上界；文档内容的
+   Require Import Lia 加载 micromega 插件 ⇒ 落在边界之后（上界不变、计数增）；
+   第二份新文档（doc_init 再跑）不重标。 *)
+let root_boundary_child () =
+  ignore (init ());
+  let bound0 = O.root_loads_bound () in
+  require "S5 child: root boundary recorded at the bootstrap root" (bound0 >= 3L);
+  require "S5 child: root boundary equals the dynamic ordinal bound at that point"
+    (O.dynamic_count () = Some bound0);
+  let make raw name =
+    let uri = Lang.LUri.of_string ("file:///tmp/ck_probe_" ^ name ^ ".v") |> Lang.LUri.File.of_uri |> get (name ^ " file URI") in
+    let doc = Shell.make_doc ~token:(Coq.Limits.create_atomic ()) ~uri ~raw in
+    (match doc.Fleche.Doc.completed with
+     | Fleche.Doc.Completion.Failed _ -> failwith ("S5 child: " ^ name ^ " document creation failed")
+     | _ -> ());
+    doc
+  in
+  let _, outcome = Shell.step_doc_with_node ~token:(Coq.Limits.create_atomic ()) ~doc:(make "Require Import Lia.\n" "lia") ~cursor:0 in
+  (match outcome with
+   | `Step _ -> ()
+   | _ -> failwith "S5 child: lia step outcome is not a step");
+  let bound1 = O.root_loads_bound () and count1 = O.dynamic_count () in
+  require "S5 child: document-triggered load is after the root boundary" (bound1 = bound0);
+  require "S5 child: document-triggered load increased the dynamic count" (count1 > Some bound0);
+  ignore (make "Lemma ck_second : True.\nProof.\nexact I.\nQed.\n" "second");
+  require "S5 child: a later document does not re-mark the root boundary" (O.root_loads_bound () = bound0);
+  Printf.printf "fresh process %d: S5 root boundary %Ld fixed at the bootstrap root; Require Import Lia loaded %Ld plugin(s) after it; a later document did not re-mark it\n"
+    (Unix.getpid ()) bound0
+    (match count1 with Some c -> Int64.sub c bound0 | None -> 0L)
+
 let () =
   match Sys.argv with
   | [| _ |] -> run_parent ()
+  | [| _; "--root-boundary-child" |] -> root_boundary_child ()
   | [| _; "--restore-child"; dir; mode |] -> restore_child dir mode
-  | _ -> failwith "usage: checkpoint_probe [--restore-child <dir> <wrong-platform|happy>]"
+  | _ -> failwith "usage: checkpoint_probe [--restore-child <dir> <wrong-platform|happy> | --root-boundary-child]"

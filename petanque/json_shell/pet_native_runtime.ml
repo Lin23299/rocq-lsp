@@ -602,7 +602,13 @@ let pull_one header (op : Registry.operation) =
         (* 续接 / fork 线：从前沿节点的真实 state 起算（parent = 前沿节点的回执与
            实际执行起点一致）；新线从 workspace init 起算。 *)
         (match root with
-         | None -> Shell.make_doc ~token ~uri ~raw
+         | None ->
+             let doc = Shell.make_doc ~token ~uri ~raw in
+             (* 新线从 workspace init 起算：实例的建根点之一（doc_init 已完成、正文未执行）。 *)
+             (match doc.Fleche.Doc.completed with
+              | Fleche.Doc.Completion.Failed _ -> ()
+              | _ -> Checkpoint_observe.mark_root_boundary ());
+             doc
          | Some root -> Shell.make_doc_at ~uri ~raw ~root)
   in
   (* 步前快照（spec §1.2）：中断真实发生时作为恢复父快照。 *)
@@ -831,9 +837,10 @@ let cold_locate header binding request file relative_file target logical_target 
                     Registry.register_operation binding operation;
                     T.locator_reply header aux
                 | _ ->
-                    (* 初始化根真实可用：登记唯一 context/line（frontier=root，
+                    (* 初始化根真实可用（建根点）：登记唯一 context/line（frontier=root，
                        revision=0）；Root ⇒ LocatedRoot（根状态真实存在）；
                        其它目标未到 ⇒ NeedsPrefix（最近有效前驱=root，无边界事实）。 *)
+                    Checkpoint_observe.mark_root_boundary ();
                     let context_id, _, _ = T.op_binding_line_owner binding in
                     let line_key = mint_cold_line context_id in
                     let line_id = id line_key in
@@ -1142,6 +1149,9 @@ let step_reply ~request request_view =
                                      let doc =
                                        Shell.make_doc ~token:(Coq.Limits.create_atomic ())
                                          ~uri ~raw in
+                                     (match doc.Fleche.Doc.completed with
+                                      | Fleche.Doc.Completion.Failed _ -> ()
+                                      | _ -> Checkpoint_observe.mark_root_boundary ());
                                      context_op.doc <- Some doc;
                                      Some doc
                                  | None -> None)
