@@ -20,3 +20,6 @@
     instrumentation plugins for serlib if those available. [user_loader] can be
     used to override the default of [Fl_dynload.load_packages] as loader. *)
 val plugin_handler : (string list -> unit) option -> Mltop.PluginSpec.t -> unit
+
+(** 同 plugin_handler 的映射，按 findlib 包名（字符串）调用。 *)
+val plugin_name_handler : (string list -> unit) option -> string -> unit

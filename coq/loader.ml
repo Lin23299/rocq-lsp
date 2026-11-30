@@ -99,3 +99,12 @@ let plugin_handler user_loader =
       safe_loader serlib_pkg
     | None ->
       safe_loader fl_pkg
+
+(* 与 plugin_handler 同一映射，但按 findlib 包名调用：供 checkpoint 预加载以
+   Declare ML Module 的同一入口（含 serlib 伴随包）加载单个包。 *)
+let plugin_name_handler user_loader fl_pkg =
+  let loader = Option.default default_loader user_loader in
+  let safe_loader = safe_loader loader in
+  match map_serlib fl_pkg with
+  | Some serlib_pkg -> safe_loader serlib_pkg
+  | None -> safe_loader fl_pkg

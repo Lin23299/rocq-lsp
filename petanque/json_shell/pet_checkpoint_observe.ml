@@ -303,11 +303,27 @@ let preload (plan : T.checkpoint_preload_plan) =
                 Error "preload package step does not match its resolved files"
               else begin
                 let before = List.length !events in
-                load_packages packages;
+                (* 单包步骤经 Coq 自己的 Mltop 记账加载（known_loaded_modules / findlib 已记录包），
+                   与 Declare ML Module 走同一入口：恢复实例解冻封存状态时
+                   Mltop.unfreeze_ml_modules 按状态里的 ML 模块表重触发加载，裸 Dynlink /
+                   Fl_dynload 预加载的插件不在 Coq 的账里 ⇒ 解冻时二次 Dynlink 失败
+                   （"already loaded"）。多包步骤保持初始化阶段的直接加载。 *)
+                (match packages with
+                 | [package] ->
+                     (* = Mltop.load_ml_object（未导出）：经 hook 加载（与 Declare ML Module
+                        同一入口，含 serlib 伴随包）后记入 known_loaded_modules。 *)
+                     Coq.Loader.plugin_name_handler (Some load_packages) package;
+                     Mltop.add_known_module package
+                 | _ -> load_packages packages);
                 let added = List.length !events - before in
-                let expected = List.map (fun r -> Findlib_file r.T.rla_path) files @ [Packages packages] in
-                let got = List.filteri (fun k _ -> k < added) !events |> List.rev |> List.map (fun e -> e.call, e.returned) in
-                if got = List.map (fun call -> call, true) expected then run (i + 1)
+                let expected = List.map (fun r -> r.T.rla_path) files in
+                let got = List.filteri (fun k _ -> k < added) !events |> List.rev in
+                (* 记录 = 计划里的文件按序全部成功 + 恰一个 Packages 事件（经 Coq 加载器时
+                   hook 可能换成 serlib 包名，所以不核包名）。 *)
+                let got_files = List.filter_map (fun e -> match e with { call = Findlib_file path; returned; _ } -> Some (path, returned) | _ -> None) got in
+                let got_packages = List.filter_map (fun e -> match e with { call = Packages _; returned; _ } -> Some returned | _ -> None) got in
+                if got_files = List.map (fun path -> path, true) expected && got_packages = [true]
+                then run (i + 1)
                 else Error "preload package load was not recorded as planned" end
       in
       let ( let* ) = Result.bind in
