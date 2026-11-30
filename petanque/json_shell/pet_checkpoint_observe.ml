@@ -175,6 +175,39 @@ let init_steps events =
   in
   go 0 0L []
 
+(* 根边界之后的加载步骤（与 NC01 initialization_steps 同形）：ledger 里 init_end 之后的事件先按根边界切开
+   ——前 root_loads−3 个成功文件加载及其所属 Packages 事件是根集合（doc_init 复现，不重放）——余下的
+   Packages / Coq_module 事件按 init_steps 的同一规则还原（Packages 事件的 nested 个紧邻子文件为其
+   artifacts），ordinal 从「初始化步骤数 + 根步骤数」起续编。文档触发的 `Declare ML Module` 在这里以
+   findlib 包名出现——预加载计划需要的正是包名（resolved 路径推不出包名）。只在 ordinary 串行点调用。 *)
+let steps_after_root () =
+  match !init_end with
+  | None -> None
+  | Some init_end ->
+      let events = Array.of_list (snapshot ()).events in
+      let total = Array.length events in
+      let running = Array.to_list (Array.sub events init_end (total - init_end)) in
+      let is_file = function
+        | { call = Coq_module _; returned = true; _ } | { call = Findlib_file _; returned = true; _ } -> true
+        | _ -> false in
+      let root_count = Int64.to_int (Int64.sub (root_loads_bound ()) 3L) in
+      (* 根集合 = 前 root_count 个文件加载 + 紧随其后的 Packages 事件（根加载在 make_doc 内原子完成，不跨边界）。 *)
+      let rec split seen root = function
+        | [] -> (List.rev root, [])
+        | (({ call = Packages _; _ } as e) :: rest) when seen = root_count -> split seen (e :: root) rest
+        | rest when seen = root_count -> (List.rev root, rest)
+        | e :: rest -> split (if is_file e then seen + 1 else seen) (e :: root) rest in
+      let root_events, document_events = split 0 [] running in
+      let offset base steps = List.mapi (fun k step -> match step with
+          | T.FindlibPackages s -> T.FindlibPackages { s with ordinal = get (T.U.make (Int64.of_int (base + k))) }
+          | T.CoqInitModule s -> T.CoqInitModule { s with ordinal = get (T.U.make (Int64.of_int (base + k))) }) steps in
+      match init_steps (Array.to_list (Array.sub events 0 init_end)), init_steps root_events, init_steps document_events with
+      | Some init, Some root, Some document ->
+          (* 已记录的根切不出根步骤：账与边界不一致 ⇒ 不完整。 *)
+          if root_count > 0 && root = [] then None
+          else Some (offset (List.length init + List.length root) document)
+      | _ -> None
+
 (* 运行期（init_end 之后）成功的文件加载都是动态插件：Coq_module（Dynlink.loadfile）
    与 Findlib_file（Fl_dynload 为包解析出的文件；Packages 事件本身不是加载）。任一
    已加载文件的身份读不到 ⇒ 观测不完整（None），消费者必须在解码前拒。 *)

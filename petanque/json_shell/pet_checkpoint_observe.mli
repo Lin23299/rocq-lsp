@@ -46,6 +46,11 @@ val loaded :
   boot:Ccv_protocol.Types.native_boot_binding -> capabilities:string list -> unit ->
   Ccv_protocol.Types.loaded_artifact_observation option
 
+(* 根边界之后的加载步骤（与 initialization_steps 同形、ordinal 从「初始化 + 根步骤数」起续编）：根集合
+   （doc_init 复现，不重放）不含在内；文档触发的 Declare ML Module 在这里以 findlib 包名出现。
+   任一文件身份读不到、或账与根边界不一致 ⇒ None。 *)
+val steps_after_root : unit -> Ccv_protocol.Types.runtime_init_step list option
+
 (* NC05a：按 IR21 计划执行尚未完成的初始化步骤。当前 ledger 的初始化步骤须是计划的
    真实前缀；每个 resolved 文件先核实际 sha256 / size，加载经同一 ledger，加载后核
    实际产生的文件事件与计划 exact。任一不符 ⇒ Error；已加载部分不能卸载，调用方

@@ -972,6 +972,25 @@ let root_boundary_child () =
   let bound1 = O.root_loads_bound () and count1 = O.dynamic_count () in
   require "S5 child: document-triggered load is after the root boundary" (bound1 = bound0);
   require "S5 child: document-triggered load increased the dynamic count" (count1 > Some bound0);
+  (* 同一事实的包名视图：根边界之后的步骤全是单包 findlib 步骤，包名末分量 = ring / zify / micromega_core / micromega，
+     artifacts = 该包实际加载的文件（rocq90 含 serlib 伴随），ordinal 从初始化步骤数起续编。 *)
+  let steps = match O.steps_after_root () with Some steps -> steps | None -> failwith "S5 child: post-root steps not identified" in
+  let names = List.filter_map (function
+      | T.FindlibPackages { packages = [package]; artifacts; _ } ->
+          require "S5 child: package artifacts identified" (artifacts <> []);
+          Some (String.split_on_char '.' package |> List.rev |> List.hd, List.length artifacts)
+      | T.CoqInitModule _ -> failwith "S5 child: document-triggered load recorded as a bare module, not a package"
+      | _ -> failwith "S5 child: multi-package step after the root boundary") steps in
+  require ("S5 child: Lia's document-triggered packages in load order, got " ^ String.concat "," (List.map fst names))
+    (List.map fst names = ["ring"; "zify"; "micromega_core"; "micromega"]);
+  (* ordinal 从「初始化 + 根步骤数」起续编且连续；根步骤数 ≥ 根集合文件数（每个包一步）。 *)
+  let ordinals = List.map (function T.FindlibPackages { ordinal; _ } -> T.U.get ordinal | T.CoqInitModule { ordinal; _ } -> T.U.get ordinal) steps in
+  let base = match ordinals with first :: _ -> first | [] -> failwith "S5 child: no post-root steps" in
+  require "S5 child: post-root ordinals are consecutive and start after the root steps"
+    (List.mapi (fun k o -> Int64.sub o base = Int64.of_int k) ordinals |> List.for_all Fun.id
+     && base >= Int64.of_int (List.length names));
+  Printf.printf "fresh process %d: S5 post-init steps: %s\n%!" (Unix.getpid ())
+    (String.concat "; " (List.map (fun (n, c) -> Printf.sprintf "%s (%d file(s))" n c) names));
   ignore (make "Lemma ck_second : True.\nProof.\nexact I.\nQed.\n" "second");
   require "S5 child: a later document does not re-mark the root boundary" (O.root_loads_bound () = bound0);
   Printf.printf "fresh process %d: S5 root boundary %Ld fixed at the bootstrap root; Require Import Lia loaded %Ld plugin(s) after it; a later document did not re-mark it\n"
