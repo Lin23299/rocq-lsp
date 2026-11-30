@@ -1,4 +1,8 @@
-type call = Coq_module of string | Findlib_file of string | Packages of string list
+type call =
+  | Coq_module of string
+  | Findlib_file of string
+  (* findlib 包加载：实际加载的包 + 触发它的 Declare ML Module 声明的包名（有则记）。 *)
+  | Packages of string list * string option
 type event = { call : call; returned : bool; nested : int }
 
 type observation = {

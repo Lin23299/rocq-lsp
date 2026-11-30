@@ -975,14 +975,18 @@ let root_boundary_child () =
   (* 同一事实的包名视图：根边界之后的步骤全是单包 findlib 步骤，包名末分量 = ring / zify / micromega_core / micromega，
      artifacts = 该包实际加载的文件（rocq90 含 serlib 伴随），ordinal 从初始化步骤数起续编。 *)
   let steps = match O.steps_after_root () with Some steps -> steps | None -> failwith "S5 child: post-root steps not identified" in
+  (* 包名是 Declare ML Module 声明的名字（与交换机无关；serlib 伴随只是 artifacts 里的文件）。 *)
   let names = List.filter_map (function
       | T.FindlibPackages { packages = [package]; artifacts; _ } ->
           require "S5 child: package artifacts identified" (artifacts <> []);
-          Some (String.split_on_char '.' package |> List.rev |> List.hd, List.length artifacts)
+          Some (package, List.length artifacts)
       | T.CoqInitModule _ -> failwith "S5 child: document-triggered load recorded as a bare module, not a package"
       | _ -> failwith "S5 child: multi-package step after the root boundary") steps in
   require ("S5 child: Lia's document-triggered packages in load order, got " ^ String.concat "," (List.map fst names))
-    (List.map fst names = ["ring"; "zify"; "micromega_core"; "micromega"]);
+    (List.map fst names = ["rocq-runtime.plugins.ring"; "rocq-runtime.plugins.zify";
+                           "rocq-runtime.plugins.micromega_core"; "rocq-runtime.plugins.micromega"]);
+  (* 每包至少一个文件，且至多「base + serlib 伴随」两个。 *)
+  List.iter (fun (_, files) -> require "S5 child: 1 or 2 files per package" (files = 1 || files = 2)) names;
   (* ordinal 从「初始化 + 根步骤数」起续编且连续；根步骤数 ≥ 根集合文件数（每个包一步）。 *)
   let ordinals = List.map (function T.FindlibPackages { ordinal; _ } -> T.U.get ordinal | T.CoqInitModule { ordinal; _ } -> T.U.get ordinal) steps in
   let base = match ordinals with first :: _ -> first | [] -> failwith "S5 child: no post-root steps" in

@@ -6,7 +6,12 @@
    不承诺的事：没有 U7 受管安装根身份——embedded 的 pet / rocq / ocaml_runtime
    三角色都指向当前进程实际可执行容器；安装与加载路径的授权归 IR20/IR21，
    本投影不替代它们。 *)
-type call = Coq_module of string | Findlib_file of string | Packages of string list
+type call =
+  | Coq_module of string
+  | Findlib_file of string
+  (* 一次 findlib 包加载：实际加载的包列表 + 触发它的 Declare ML Module 所声明的包名（经 hook 时有；
+     Fl_dynload 直接调用时为 None）。声明名是 Coq Mltop 记账用的名字，也是预加载计划应带的名字。 *)
+  | Packages of string list * string option
 type event = { call : call; returned : bool; nested : int }
 
 type observation = {
@@ -51,16 +56,23 @@ let load_findlib_file path = observing (Findlib_file path) Dynlink.loadfile path
 
 (* Packages 调用的子文件事件先于 Packages 事件本身入账；nested 记录本次调用
    实际产生的直接子事件数，供 initialization_steps 还原归属。 *)
+let declared_pending = ref None
+
 let load_packages packages =
   let before = List.length !events in
+  let declared = !declared_pending in
+  declared_pending := None;
   match Fl_dynload.load_packages ~debug:false ~loadfile:load_findlib_file packages with
-  | () -> record (Packages packages) true ~nested:(List.length !events - before)
+  | () -> record (Packages (packages, declared)) true ~nested:(List.length !events - before)
   | exception exn ->
       let bt = Printexc.get_raw_backtrace () in
-      record (Packages packages) false ~nested:(List.length !events - before);
+      record (Packages (packages, declared)) false ~nested:(List.length !events - before);
       Printexc.raise_with_backtrace exn bt
 
-let load_plugin = Coq.Loader.plugin_handler (Some load_packages)
+(* Coq 的 t.load_plugin（Declare ML Module 的入口）：先把声明的包名记下，再按 hook 的 serlib 映射加载。 *)
+let load_plugin spec =
+  declared_pending := Some (Mltop.PluginSpec.to_package spec);
+  Coq.Loader.plugin_handler (Some load_packages) spec
 
 (* init_kernel 在 Coq 初始化返回后调用一次。 *)
 let mark_init_done () = init_end := Some (List.length !events)
@@ -151,7 +163,8 @@ let init_steps events =
     if index = count then Some (List.rev acc)
     else
       match events.(index) with
-      | { call = Packages packages; returned = true; nested; _ } ->
+      | { call = Packages (loaded, declared); returned = true; nested; _ } ->
+          let packages = match declared with Some declared -> [declared] | None -> loaded in
           let rec children k acc =
             if k < 0 then Some (List.rev acc)
             else
