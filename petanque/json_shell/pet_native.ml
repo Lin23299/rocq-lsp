@@ -732,18 +732,20 @@ let admit_new header binding request =
           `Rejected (reject T.invalid_input)
         else `Admitted
 
-(* 单实例单 context：取第一条 Mainline 线及其 operation（须在 with_tables 内）。 *)
-let locate_context_line () =
+(* 只取该 context 和代际的原线；同线的最后操作持有已执行的文档。 *)
+let locate_context_line binding lineage =
   let chosen = ref None in
   Registry.iter_lines (fun key state ->
-      if !chosen = None && state.kind = Registry.Mainline then chosen := Some (key, state));
+      if !chosen = None && state.kind = Registry.Mainline &&
+         (match lineage with None -> true | Some (line, _) -> T.Id.get line = key) then
+        Registry.iter_operations (fun op ->
+            if T.Id.get op.line = key && T.op_binding_line_owner op.binding = T.op_binding_line_owner binding
+            then match !chosen with
+              | Some (_, _, (prev : Registry.operation)) when T.U.get (T.op_seq prev.binding) >= T.U.get (T.op_seq op.binding) -> ()
+              | _ -> chosen := Some (key, state, op)));
   match !chosen with
   | None -> None
-  | Some (line_key, line_state) ->
-      let op_ref = ref None in
-      Registry.iter_operations (fun op ->
-          if !op_ref = None && T.Id.get op.line = line_key then op_ref := Some op);
-      Option.map (fun op -> (line_key, line_state, op)) !op_ref
+  | Some owner -> Some owner
 
 (* —— NN01 冷定位（rmcp-24 §7，须在 with_tables 内调用）——
    无任何 BeginLine 线时：用绑定的 file/relative_file + 已封存 B.source 字节 +
@@ -1083,7 +1085,8 @@ let step_reply ~request request_view =
                      match Registry.bind_file file relative_file with
                      | `Conflict -> reject T.invalid_input
                      | `Ok ->
-                   (match locate_context_line () with
+                    (match locate_context_line binding lineage with
+                     | None when expected_context <> None || lineage <> None -> reject T.StaleRevision
                     | None ->
                         (* NN01 冷定位（rmcp-24 §7）：无任何 BeginLine 线时不再拒绝，
                            而是用绑定的 file/relative_file + 已封存 B.source 字节 +
