@@ -74,6 +74,12 @@ let rec member_within count node = function
         | None -> member_within count node tail
   | _ -> false
 
+(* 第一个已执行步之前只允许初始化反馈节点（ast = None；它们不执行文本、不是步）。
+   前驱一旦是带 AST 的节点，所选前沿就不是从根起的完整前缀。 *)
+let rec feedback_chain = function
+  | None -> true
+  | Some node -> Fleche.Doc.Node.ast node = None && feedback_chain node.Fleche.Doc.Node.prev
+
 (* 从已 ACK 的真实前沿逆行；每一条边同时核 B1 索引、原操作及 Fleche
    prev 对象。源换绑、跨脚本续接、fork/select 的候选前沿均不猜。 *)
 let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
@@ -121,7 +127,7 @@ let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
   let size = String.length raw in
   let rec walk seq node stop next acc =
     if seq = 0L then
-      let* () = require (stop = 0L && Stdlib.Option.is_none next
+      let* () = require (stop = 0L && feedback_chain next
         && Hashtbl.find_opt Registry.root_nodes (T.Id.get node) = Some line) Unavailable in
       let steps, infos = List.split acc in
       let horizon = Pet_source_prefix.horizon_of doc (Int64.to_int frontier_stop) in
