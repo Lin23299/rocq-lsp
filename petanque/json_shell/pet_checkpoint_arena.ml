@@ -6,19 +6,23 @@
       finish 总量 + SHA-256（S.sha256）核对后按 artifact_id 封存进材料表；
     - 下载 spool（view 通道）：transfer id → 原身份、预算、封存字节和游标。
       Arena 核配对/额度/期限，dispatch 核通道身份并产生 wire 回复；
-    - import arena：cache id → {材料集 artifact_id→bytes；phase =
-      Preparing|Prepared|Activated；group；import_binding}。register_import_material
-      收集材料，prepare 做反序列化 + Pet_checkpoint_graph.validate_* 全过 ⇒
-      Prepared（并产出本批派生的 import map 与 mapping artifact_ref），
-      take_for_activation 供 activate 核对后置 Activated。
-    不承诺的事：不解释 wire、不做预算/配对矩阵/期限裁决；不伪造材料——
-    digest 不符即弃并释放输入配额；上传材料封存后本批无独立 release 通道，
-    输入配额保持占用（真实材料仍在内存，与 source 封存同口径），只在所属
-    scope Closed 时经 discard_operation 按属主操作回收并释放配额；下载材料
-    的 release 是真实清理（释放字节、置 released，后续 pull 报 Retired）；
-    下方旧 prepare 只是结构校验脚手架；空 map 不能证明恢复。ordinary 路由
-    不调用这些入口，未重建并探测实际 kernel roots 前不得恢复发布。
-    锁序约定：本模块锁 → Registry 锁（输入配额记账），禁止反序。 *)
+     - import arena：cache id → {材料集 artifact_id→(请求 Ref, bytes)；phase =
+       Preparing|Prepared|Activated；group；import_binding；restored}。
+       register_import_material 只按请求 Ref 收料并核 kind/digest/bytes；
+       decode_import_metadata 解码 manifest / requirements（历史引用按三元组解析）
+       并过 Pet_checkpoint_graph.validate_*；bundle 帧解码与 NC07 全根访问由
+       dispatch 在本模块锁外调用 format / restore 完成；publish_import 只在 NC07
+       全部通过后置 Prepared、保存新映射并开 mapping 下载租约；
+       take_for_activation 供 activate 核对后置 Activated。
+     不承诺的事：不解释 wire、不做预算/配对矩阵/期限裁决；不伪造材料——
+     digest 不符即弃并释放输入配额；上传材料封存后本批无独立 release 通道，
+     输入配额保持占用（真实材料仍在内存，与 source 封存同口径），只在所属
+     scope Closed 时经 discard_operation 按属主操作回收并释放配额；下载材料
+     的 release 是真实清理（释放字节、置 released，后续 pull 报 Retired）；
+     空 map 或 Preparing 条目不能证明恢复，只有 NC07 全根可访问后的 Prepared
+     条目才携带新映射。ordinary 导入路由在 Marshal 解码之前以既有可信来源核
+     控制许可（预算 purpose 配对）、包身份（请求 Ref）、长度/摘要与实际兼容性。
+     锁序约定：本模块锁 → Registry 锁（输入配额记账），禁止反序。 *)
 
 module T = Ccv_protocol.Types
 module S = Ccv_protocol.Strict_json
@@ -54,10 +58,12 @@ type download_state = {
 type import_phase = Preparing | Prepared | Activated
 
 type import_entry = {
-  mutable materials : (string, string) Hashtbl.t;  (* cache 的材料集（artifact_id→封存字节） *)
+  mutable materials : (string, T.artifact_ref * string) Hashtbl.t;  (* cache 的材料集（artifact_id → 请求 Ref + 封存字节） *)
   mutable phase : import_phase;
   mutable group : T.Id.t option;        (* 导入记账组（ci_group），activate 取回 *)
-  mutable import_binding : T.op_binding option;   (* 触发 prepare 的导入操作 *)
+  mutable import_binding : T.op_binding option;   (* 触发导入的操作 *)
+  mutable restored : Pet_checkpoint_restore.restored option;   (* NC07 全根可访问后的新映射（Prepared 起） *)
+  mutable mapping : T.artifact_ref option;   (* 已发布的 mapping ArtifactRef（activate 核对） *)
 }
 
 (* 上传封存材料：字节 + 完整 artifact_ref（begin 幂等核对身份用）+ 上传它的操作
@@ -66,6 +72,7 @@ type sealed_material = {
   bytes : string;
   artifact : T.artifact_ref;
   operation : T.Id.t;
+  operation_seq : int64;                (* 上传它的 binding 的 operation_seq（与 id 一起标识属主） *)
 }
 
 let lock = Mutex.create ()
@@ -189,11 +196,25 @@ let finish_upload transfer_id operation :
             else begin
               Hashtbl.replace materials (T.Id.get transfer_id)
                 { bytes = raw; artifact = up.transfer.ct_artifact;
-                  operation = up.transfer.ct_operation };
+                  operation = up.transfer.ct_operation;
+                  operation_seq = T.U.get up.transfer.ct_operation_seq };
               Hashtbl.remove uploads (T.Id.get transfer_id);
               `Registered up.transfer.ct_artifact
             end
           end)
+
+(* 导出 / 观测侧按请求 Ref 取材料原字节：上传封存表按 artifact_id 查，kind /
+   digest / bytes 与请求 Ref 完全一致才给出；这是 ordinary 导出 / 观测路由的材料
+   来源，与 import cache 的材料集无关。 *)
+let material_bytes (ref : T.artifact_ref) : [`Ok of string | `Missing | `Inexact] =
+  with_lock (fun () ->
+      match Hashtbl.find_opt materials (T.Id.get ref.artifact_id) with
+      | None -> `Missing
+      | Some sealed ->
+          if sealed.artifact.artifact_kind <> ref.artifact_kind
+             || not (artifact_same sealed.artifact ref)
+             || S.sha256 sealed.bytes <> T.Digest.get ref.artifact_digest then `Inexact
+          else `Ok sealed.bytes)
 
 (* 按属主操作真实回收全部材料（item 5 EndScope Closed 用；本模块锁内，输入配额
    经 Registry 锁——锁序 本模块锁 → Registry 锁，调用方不得持 Registry 锁）：
@@ -250,6 +271,46 @@ let discard_operation ~operation =
   List.iter (Hashtbl.remove imports) import_keys;
   !dropped
 
+(* 登记前被拒的请求（dispatch 的 `Rejected_pre）只回收「它自己」上传的材料：属主
+   (operation, operation_seq) 与被拒 binding 一致。请求 binding 的 (id, seq) 在 Rust
+   侧由 W02 按请求分配、上传与消费它的请求同用一个 (id, seq)，所以同 (id, seq) 的
+   上传（含请求未点名的）都属于这一请求；同 id 异 seq 的在途操作（已登记在 Registry、
+   有自己的上传与 arena 条目）不受影响。下载 spool 与 import arena 条目只由登记后的
+   run_* 产生、不属于被拒请求，这里不碰。调用方持本模块锁、不持 Registry 锁（配额经
+   Registry 锁）。返回删除的材料条数。 *)
+let discard_rejected ~operation ~seq =
+  let owned op s = T.Id.get op = T.Id.get operation && s = seq in
+  let dropped = ref 0 in
+  let upload_keys =
+    Hashtbl.fold
+      (fun key (up : upload_state) acc ->
+         if owned up.transfer.ct_operation (T.U.get up.transfer.ct_operation_seq) then key :: acc else acc)
+      uploads []
+  in
+  List.iter
+    (fun key ->
+       (match Hashtbl.find_opt uploads key with
+        | Some up -> release_input up.expected_bytes
+        | None -> ());
+       Hashtbl.remove uploads key)
+    upload_keys;
+  let material_keys =
+    Hashtbl.fold
+      (fun key (sealed : sealed_material) acc ->
+         if owned sealed.operation sealed.operation_seq then key :: acc else acc)
+      materials []
+  in
+  List.iter
+    (fun key ->
+       (match Hashtbl.find_opt materials key with
+        | Some sealed ->
+            release_input (T.U.get sealed.artifact.artifact_bytes);
+            incr dropped
+        | None -> ());
+       Hashtbl.remove materials key)
+    material_keys;
+  !dropped
+
 (* —— 下载迁移（原始预算与 lease 同寿命）—— *)
 
 (* 在获取账本锁前核完整字节，避免大包哈希阻塞控制通道。 *)
@@ -257,13 +318,12 @@ let matches_download_bytes ((tr : T.checkpoint_transfer), bytes) =
   let r = tr.ct_artifact in
   Int64.of_int (String.length bytes) = T.U.get r.artifact_bytes
   && T.Digest.get r.artifact_digest = S.sha256 bytes
-
-(* Arena 锁内，调用者已核不可变材料的全文身份。整批先核，无部分登记。
-   同一 operation 的同类租约只开一次；
-   released 墓碑保留到 scope 清理，防止重开。所有保留量计入 checkpoint 下载额度。 *)
-let open_export_locked ~boot ~budget ~manifest ~bundle =
-  let pair = [manifest; bundle] in
-  let first, _ = manifest and second, _ = bundle in
+(* Arena 锁内，调用者已在锁外用 matches_download_bytes 核过全文摘要。整批先核，
+   无部分登记：每个 transfer 的 kind 与原预算的输出矩阵配对、Ref 长度与实际
+   字节一致、全部同属一个 operation；同一 operation 的租约只开一次；released
+   墓碑保留到 scope 清理，防止重开。所有保留量计入 checkpoint 下载额度。 *)
+let register_leases_locked ~boot ~budget leases =
+  let first = fst (List.hd leases) in
   let operation = first.T.ct_operation in
   let cap = T.U.get (T.boot_view_quota boot) in
   let rec validate room = function
@@ -278,31 +338,46 @@ let open_export_locked ~boot ~budget ~manifest ~bundle =
         if not size_ok || n <= 0L || n <> T.U.get r.artifact_bytes then `Rejected
         else if n > room then `Capacity
         else validate (Int64.sub room n) rest in
-  if first.ct_artifact.artifact_kind <> T.CkManifest
-     || second.ct_artifact.artifact_kind <> T.CkBundle
-     || first.ct_transfer = second.ct_transfer || second.ct_operation <> operation
-     || T.U.get first.ct_operation_seq <= 0L
-     || not (T.budget_for_checkpoint_entry boot budget) then `Rejected
+  if T.U.get first.ct_operation_seq <= 0L || not (T.budget_for_checkpoint_entry boot budget)
+     || List.exists (fun ((tr : T.checkpoint_transfer), _) -> T.Id.get tr.ct_operation <> T.Id.get operation) leases
+  then `Rejected
   else if Registry.deadline_expired budget `Execution || Registry.deadline_expired budget `Output then `Rejected
   else if List.exists (fun ((tr : T.checkpoint_transfer), _) ->
-      Hashtbl.mem downloads (T.Id.get tr.ct_transfer)) pair
+      Hashtbl.mem downloads (T.Id.get tr.ct_transfer)) leases
       || Hashtbl.fold (fun _ d found -> found || d.transfer.ct_operation = operation) downloads false
   then `Conflict
   else
     let available = min (Int64.sub cap !download_reserved) (T.U.get (T.budget_output_bytes budget)) in
-    match validate available pair with
+    match validate available leases with
     | (`Rejected | `Capacity) as failure -> failure
     | `Ready left ->
         if Registry.deadline_expired budget `Execution || Registry.deadline_expired budget `Output then `Rejected
         else begin
-          let entries = List.map (fun (transfer, sealed) ->
-              T.Id.get transfer.T.ct_transfer,
-              { transfer; budget; sealed; offset = 0L; seq = 0L;
-                pending = None; last_digest = None; release = None }) pair in
-          List.iter (fun (key, state) -> Hashtbl.add downloads key state) entries;
+          List.iter (fun (transfer, sealed) ->
+              Hashtbl.add downloads (T.Id.get transfer.T.ct_transfer)
+                { transfer; budget; sealed; offset = 0L; seq = 0L;
+                  pending = None; last_digest = None; release = None }) leases;
           download_reserved := Int64.add !download_reserved (Int64.sub available left);
           `Opened
         end
+
+(* 导出成对租约（NC03 → NC04）：manifest + bundle 同属原 encode 操作。 *)
+let open_export_locked ~boot ~budget ~manifest ~bundle =
+  let pair = [manifest; bundle] in
+  let first, _ = manifest and second, _ = bundle in
+  let operation = first.T.ct_operation in
+  if first.ct_artifact.artifact_kind <> T.CkManifest
+     || second.ct_artifact.artifact_kind <> T.CkBundle
+     || first.ct_transfer = second.ct_transfer || second.ct_operation <> operation
+  then `Rejected
+  else register_leases_locked ~boot ~budget pair
+
+(* 单流输出租约：导入 mapping（NC06，绑定原 import 操作）或 collect 的
+   requirements（NC02，绑定原 collect 操作）；kind 由调用方按方法矩阵指定。 *)
+let open_single_locked ~boot ~budget ~kind ~lease =
+  let (tr : T.checkpoint_transfer), _ = lease in
+  if tr.ct_artifact.artifact_kind <> kind then `Rejected
+  else register_leases_locked ~boot ~budget [lease]
 
 (* pull：credit 1..8192、seq=last_ack+1（或重放 pending）、offset=已确认偏移；
    二进制材料不做 UTF-8 截断；end=到达总量。块 ≤8192。 *)
@@ -394,7 +469,11 @@ let release_download transfer_id ~operation ~reason ~record :
                 `Released
               end)
 
-(* —— import arena —— *)
+(* —— import arena（NC06 材料 / NC08 取用）——
+   材料只按请求 Ref 登记（kind / digest / bytes 来自可信 driver 请求，不从包内
+   自述）；元数据解码与 Graph 校验在此（纯字节，不触碰 Rocq）；bundle 的帧解码
+   与 NC07 全根访问归 dispatch 调用的 Pet_checkpoint_format / restore，不在本
+   模块锁内执行；NC07 全部通过后才 publish_import。 *)
 
 let import_entry_of cache_key =
   match Hashtbl.find_opt imports cache_key with
@@ -402,134 +481,168 @@ let import_entry_of cache_key =
   | None ->
       let entry =
         { materials = Hashtbl.create 8; phase = Preparing; group = None;
-          import_binding = None }
+          import_binding = None; restored = None; mapping = None }
       in
       Hashtbl.add imports cache_key entry;
       entry
 
-(* 材料收集：把上传封存表中的该 artifact 字节登记进 cache 的材料集；
-   仅 Preparing 阶段接受（已 Prepared/Activated 的 cache 不再收料）。 *)
-let register_import_material ~cache (ref : T.artifact_ref) :
-    [`Ok | `Missing | `Conflict] =
-  with_lock (fun () ->
-      match Hashtbl.find_opt materials (T.Id.get ref.artifact_id) with
-      | None -> `Missing
-      | Some sealed ->
-          let entry = import_entry_of (T.Id.get cache) in
-          if entry.phase <> Preparing then `Conflict
-          else begin
-            Hashtbl.replace entry.materials (T.Id.get ref.artifact_id) sealed.bytes;
-            `Ok
-          end)
+(* 按请求 Ref 把上传封存表里的材料登记进 cache 材料集：只接受 kind / digest /
+   bytes 与请求 Ref 完全一致的上传；仅 Preparing 收料。 *)
+let admit_material_locked entry (ref : T.artifact_ref) =
+  if Hashtbl.mem entry.materials (T.Id.get ref.artifact_id) then `Ok
+  else match Hashtbl.find_opt materials (T.Id.get ref.artifact_id) with
+    | None -> `Missing
+    | Some sealed ->
+        if sealed.artifact.artifact_kind <> ref.artifact_kind
+           || not (artifact_same sealed.artifact ref) then `Conflict
+        else if entry.phase <> Preparing then `Conflict
+        else begin
+          Hashtbl.replace entry.materials (T.Id.get ref.artifact_id) (ref, sealed.bytes);
+          `Ok
+        end
 
-(* prepare 失败形态（`Prepared/`Conflict 见 prepare_import 签名）。 *)
-type prepare_failure = [ `Missing of string | `Decode of string | `Validate of string ]
+(* 请求 Ref → 原字节；再核实际字节长度与全文摘要与 Ref 一致。 *)
+let import_bytes_locked entry (ref : T.artifact_ref) =
+  match admit_material_locked entry ref with
+  | `Missing -> `Missing
+  | `Conflict -> `Inexact
+  | `Ok ->
+      let _, bytes = Hashtbl.find entry.materials (T.Id.get ref.artifact_id) in
+      if Int64.of_int (String.length bytes) <> T.U.get ref.artifact_bytes
+         || S.sha256 bytes <> T.Digest.get ref.artifact_digest then `Inexact
+      else `Ok bytes
+
+let import_bytes ~cache (ref : T.artifact_ref) : [`Ok of string | `Missing | `Inexact] =
+  with_lock (fun () ->
+      (* 首个材料到达时才建 Preparing 条目；其它阶段不收料。 *)
+      match Hashtbl.find_opt imports (T.Id.get cache) with
+      | Some entry when entry.phase <> Preparing -> `Inexact
+      | _ -> import_bytes_locked (import_entry_of (T.Id.get cache)) ref)
+
+(* 把可信请求材料（如 plan 引用的 requirements）按 Ref 登记进 cache，供之后按
+   三元组解析历史引用。 *)
+let admit_material ~cache (ref : T.artifact_ref) : [`Ok | `Missing | `Conflict] =
+  with_lock (fun () ->
+      let entry = import_entry_of (T.Id.get cache) in
+      admit_material_locked entry ref)
+
+(* 已封存内容里嵌入的历史引用（manifest.ccm_requirements、plan.scp_selection /
+   scp_requirements）不按 id 解析：在本 cache 已登记的材料里按 (kind, digest,
+   bytes) 三元组解析到当前请求传入的唯一材料；零个或多个都拒。 *)
+let resolve_import_material_locked entry ~kind ~digest ~bytes =
+  Hashtbl.fold
+    (fun _ ((material, _) as found : T.artifact_ref * string) acc ->
+       if material.artifact_kind = kind && T.Digest.get material.artifact_digest = digest
+          && T.U.get material.artifact_bytes = bytes then found :: acc else acc)
+    entry.materials []
+  |> function
+    | [ one ] -> `Resolved one
+    | [] -> `Unresolved
+    | _ -> `Ambiguous
 
 let ( let* ) = Result.bind
 
-(* prepare 内核（须已持模块锁）：manifest/requirements 反序列化 + 三项纯校验
-   + 派生本批 import map；不触碰 entry（发布归 prepare_import）。 *)
-let prepare_validated ~cache ~binding ~group ~instance ~backend_epoch ~manager_epoch
-    ~(manifest : T.artifact_ref) ~manifest_cap manifest_bytes :
-    [ `Prepared of string * T.artifact_ref | prepare_failure ] =
+type decoded_import = {
+  di_manifest : T.checkpoint_coverage_manifest;
+  di_requirements : T.checkpoint_requirements;
+  di_requirements_ref : T.artifact_ref;   (* 解析到的当前请求 Ref（不是包内历史 id） *)
+  di_requirements_bytes : string;
+}
+
+(* 元数据解码 + Graph 校验（不解码 bundle）。manifest_bytes 是请求 Ref 的原字节；
+   requirements 由 manifest 的历史引用按三元组解析。 *)
+let decode_import_metadata_locked entry ~manifest_cap (manifest_ref : T.artifact_ref) manifest_bytes =
   let decode_with decode label bytes =
     match decode S.message_limits bytes with
     | Error _ -> Error (`Decode label)
-    | Ok value -> Ok value
-  in
-  let check_graph result =
-    match result with
-    | Ok () -> Ok ()
-    | Error message -> Error (`Validate message)
-  in
+    | Ok value -> Ok value in
+  let check_graph = function Ok () -> Ok () | Error message -> Error (`Validate message) in
   match
-    let* ccm =
-      decode_with T.decode_checkpoint_coverage_manifest "manifest 反序列化失败"
-        manifest_bytes
-    in
-    let* requirement_bytes =
-      match
-        Hashtbl.find_opt materials (T.Id.get ccm.ccm_requirements.artifact_id)
-      with
-      | Some sealed -> Ok sealed.bytes
-      | None -> Error (`Missing "requirements 材料未上传")
-    in
-    let* requirements =
-      decode_with T.decode_checkpoint_requirements "requirements 反序列化失败"
-        requirement_bytes
-    in
+    let* () =
+      if manifest_ref.artifact_kind <> T.CkManifest then Error (`Decode "manifest kind")
+      else Ok () in
+    let* manifest = decode_with T.decode_checkpoint_coverage_manifest "manifest 反序列化失败" manifest_bytes in
+    let historical = manifest.ccm_requirements in
+    let* requirements_ref, requirements_bytes =
+      match resolve_import_material_locked entry ~kind:T.CkRequirements
+              ~digest:(T.Digest.get historical.artifact_digest)
+              ~bytes:(T.U.get historical.artifact_bytes) with
+      | `Resolved (ref, bytes) -> Ok (ref, bytes)
+      | `Unresolved -> Error (`Decode "requirements 材料未在本 cache 登记")
+      | `Ambiguous -> Error (`Decode "requirements 历史引用歧义") in
+    let* requirements = decode_with T.decode_checkpoint_requirements "requirements 反序列化失败" requirements_bytes in
     let* () = check_graph (Graph.validate_requirements requirements) in
-    let* () = check_graph (Graph.validate_manifest ~max_bytes:manifest_cap ccm) in
-    let map : T.checkpoint_import_map =
-      {
-        cim_cache = cache;
-        cim_group = group;
-        cim_import_operation = T.op_binding_operation binding;
-        cim_instance = instance;
-        cim_backend_epoch = backend_epoch;
-        cim_manager_epoch = manager_epoch;
-        cim_manifest = manifest;
-        cim_rows = [];
-        cim_validated_node_count = uint 0L;
-      }
-    in
-    let* () = check_graph (Graph.validate_import_map map) in
-    match T.encode_checkpoint_import_map S.message_limits map with
-    | Error _ -> Error (`Validate "import_map 编码失败")
-    | Ok map_bytes ->
-        (* mapping 的 digest/bytes 取实际派生的 map 字节（它就是下载 spool 服务的
-           材料）。Rust checkpoint.rs:246-256 以 artifact.digest/bytes 核每一块与
-           末块 SHA-256：取 manifest 同值而服务 map 字节 ⇒ 末块摘要必不符 ⇒ 隔离。 *)
-        let mapping : T.artifact_ref =
-          {
-            artifact_id =
-              id_value
-                (Format.asprintf "map-%s-%s" (T.Id.get cache)
-                   (T.Id.get (T.op_binding_operation binding)));
-            artifact_digest = get (T.Digest.make (S.sha256 map_bytes));
-            artifact_bytes = uint (Int64.of_int (String.length map_bytes));
-            artifact_kind = T.CkMap;
-          }
-        in
-        Ok (map_bytes, mapping)
+    let* () = check_graph (Graph.validate_manifest ~max_bytes:manifest_cap manifest) in
+    Ok { di_manifest = manifest; di_requirements = requirements; di_requirements_ref = requirements_ref;
+         di_requirements_bytes = requirements_bytes }
   with
-  | Ok (map_bytes, mapping) -> `Prepared (map_bytes, mapping)
+  | Ok decoded -> `Decoded decoded
   | Error failure -> failure
 
-(* prepare：材料齐（plan/manifest/bundle/compatibility 均已入 cache 材料集，
-   requirements 由 manifest 引用、从上传封存表解析）⇒ prepare_validated 全过
-   ⇒ phase=Prepared、group/import_binding 记账，返回（派生 import map 字节,
-   mapping artifact_ref）。
-   本批口径：导入映射行留空（validated_node_count=0 合法）；mapping 的
-   digest/bytes 取实际派生的 map 字节、id=map-<cache>-<operation>——真实 map
-   由后续 owner 输入（devlog「实际 NC01 完整制品事实…」）。 *)
-let prepare_import ~cache ~binding ~group ~instance ~backend_epoch ~manager_epoch
-    ~plan ~manifest ~bundle ~compatibility ~manifest_cap :
-    [ `Prepared of string * T.artifact_ref | `Conflict | prepare_failure ] =
+type metadata_failure = [ `Missing of string | `Decode of string | `Validate of string ]
+
+let decode_import_metadata ~cache ~manifest_cap (manifest_ref : T.artifact_ref) =
   with_lock (fun () ->
-      let cache_key = T.Id.get cache in
-      let entry = import_entry_of cache_key in
-      if entry.phase <> Preparing then `Conflict
+      match Hashtbl.find_opt imports (T.Id.get cache) with
+      | None -> `Missing "cache 没有任何已登记材料"
+      | Some entry ->
+          (match import_bytes_locked entry manifest_ref with
+           | `Ok manifest_bytes -> decode_import_metadata_locked entry ~manifest_cap manifest_ref manifest_bytes
+           | `Missing -> `Missing "manifest 材料未在本 cache 登记"
+           | `Inexact -> `Decode "manifest 实际字节与请求 Ref 不一致"))
+
+(* 实例内是否已有任何导入 arena（Preparing / Prepared / Activated）。 *)
+let import_arena_count () = with_lock (fun () -> Hashtbl.length imports)
+
+(* 导入失败的本地清理（NC09 的一部分）：只删本次 cache 的 Preparing 条目；已
+   Prepared / Activated 的条目不由此删。已上传材料仍在上传封存表，随属主操作在
+   EndScope Closed 时回收（既有口径）。 *)
+let fail_import ~cache =
+  with_lock (fun () ->
+      match Hashtbl.find_opt imports (T.Id.get cache) with
+      | Some entry when entry.phase = Preparing -> Hashtbl.remove imports (T.Id.get cache)
+      | _ -> ())
+
+(* NC07 全部通过后的发布：phase=Prepared，保存新映射，开 mapping 下载租约。
+   Arena 锁内完成；终态由 dispatch 随后在 Registry 锁内写入。 *)
+let publish_import ~boot ~budget ~cache ~binding ~group ~restored =
+  with_lock (fun () ->
+      let entry = import_entry_of (T.Id.get cache) in
+      if entry.phase <> Preparing then Error `Conflict
       else
-        let bytes_of (ref : T.artifact_ref) =
-          Hashtbl.find_opt entry.materials (T.Id.get ref.artifact_id)
-        in
-        match (bytes_of plan, bytes_of manifest, bytes_of bundle, bytes_of compatibility) with
-        | Some _, Some manifest_bytes, Some _, Some _ -> (
-            match
-              prepare_validated ~cache ~binding ~group ~instance ~backend_epoch
-                ~manager_epoch ~manifest ~manifest_cap manifest_bytes
-            with
-             | `Prepared _ as prepared ->
-                entry.phase <- Prepared;
-                entry.group <- Some group;
-                entry.import_binding <- Some binding;
-                prepared
-            | failure ->
-                (failure
-                  :> [ `Prepared of string * T.artifact_ref | `Conflict
-                      | prepare_failure ]))
-        | _ -> `Missing "材料未齐（plan/manifest/bundle/compatibility）")
+        match T.checkpoint_budget_binding budget with
+        | None -> Error `Rejected
+        | Some (control, attempt, _, _, _) ->
+            let map_bytes =
+              match T.encode_checkpoint_import_map S.message_limits restored.Pet_checkpoint_restore.map with
+              | Ok bytes -> bytes
+              | Error _ -> "" in
+            if map_bytes = "" then Error `Rejected
+            else
+              let mapping_ref : T.artifact_ref =
+                { artifact_id = id_value (Format.asprintf "map-%s-%s" (T.Id.get cache)
+                                     (T.Id.get (T.op_binding_operation binding)));
+                  artifact_digest = get (T.Digest.make (S.sha256 map_bytes));
+                  artifact_bytes = uint (Int64.of_int (String.length map_bytes));
+                  artifact_kind = T.CkMap } in
+              let transfer : T.checkpoint_transfer =
+                { ct_transfer = mapping_ref.artifact_id;
+                  ct_operation = T.op_binding_operation binding;
+                  ct_operation_seq = T.op_seq binding; ct_control = control; ct_attempt = attempt;
+                  ct_artifact = mapping_ref } in
+              match open_single_locked ~boot ~budget ~kind:T.CkMap ~lease:(transfer, map_bytes) with
+              | `Opened ->
+                  entry.phase <- Prepared;
+                  entry.group <- Some group;
+                  entry.import_binding <- Some binding;
+                  entry.restored <- Some restored;
+                  entry.mapping <- Some mapping_ref;
+                  (* 恢复线 id 自此预留：激活前线表里没有它、真释放后线表里也没有它，
+                     两种情况 BeginLine 都不得把它当新线。 *)
+                  Registry.with_tables (fun () ->
+                      Registry.reserve_restored_line restored.Pet_checkpoint_restore.line);
+                  Ok (transfer, map_bytes)
+              | (`Conflict | `Rejected | `Capacity) as failure -> Error failure)
 
 (* take_for_activation：仅 Prepared 的 cache 可被激活（核对归 dispatch；
    通过后 dispatch 调 mark_activated 置 Activated）。 *)

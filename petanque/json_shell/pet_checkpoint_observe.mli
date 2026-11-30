@@ -1,5 +1,5 @@
 type call = Coq_module of string | Findlib_file of string | Packages of string list
-type event = { call : call; returned : bool }
+type event = { call : call; returned : bool; nested : int }
 
 type observation = {
   ocaml_version : string;
@@ -15,7 +15,28 @@ type observation = {
 }
 
 val load_module : string -> unit
+(* Fl_dynload 为包解析出的单个文件（与 Coq.Init 初始化相同的 checked_load 接缝）。 *)
+val load_findlib_file : string -> unit
 val load_plugin : Mltop.PluginSpec.t -> unit
 
 (* 只在 ordinary 串行点调用。局部观察不含已核载荷身份或兼容结论。 *)
 val snapshot : unit -> observation
+
+(* init_kernel 在 Coq 初始化返回后调用一次，划分初始化步骤与运行期加载。 *)
+val mark_init_done : unit -> unit
+
+(* IR18 共享 LoadedArtifactObservation 的原生投影（NC01）：字段全部来自当前
+   进程真实运行时事实、本 ledger 与 boot 平台；ledger 溢出、init 未标记、
+   任一已加载文件或自身可执行容器身份读不到 ⇒ None（不完整，消费者不得
+   判兼容）。不含 U7 受管安装根身份；capabilities 由调用方给真正接线的
+   处理器能力。只在 ordinary 串行点调用（会读取实际文件计算 sha256）。 *)
+val loaded :
+  boot:Ccv_protocol.Types.native_boot_binding -> capabilities:string list -> unit ->
+  Ccv_protocol.Types.loaded_artifact_observation option
+
+(* NC05a：按 IR21 计划执行尚未完成的初始化步骤。当前 ledger 的初始化步骤须是计划的
+   真实前缀；每个 resolved 文件先核实际 sha256 / size，加载经同一 ledger，加载后核
+   实际产生的文件事件与计划 exact。任一不符 ⇒ Error；已加载部分不能卸载，调用方
+   保持新实例隔离。不核安装根 / 受管路径（归 IR20/IR21），不执行 proof source。
+   只在 ordinary 串行点调用。 *)
+val preload : Ccv_protocol.Types.checkpoint_preload_plan -> (unit, string) result

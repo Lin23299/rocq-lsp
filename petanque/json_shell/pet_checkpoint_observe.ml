@@ -1,7 +1,13 @@
 (* NC01 的原生观察输入。路径是交给 Dynlink 的实参，不是已验载荷身份；
-   public units 也不能证明没有 private/旁路加载。此类型不进入 wire。 *)
+   public units 也不能证明没有 private/旁路加载。此类型不进入 wire。
+   `loaded` 把同一 ledger 投影成 IR18 共享的 LoadedArtifactObservation：所有
+   字段取自当前进程的真实运行时事实或 boot 绑定，没有任何回填的期待值；
+   无法建立的字段（ledger 溢出、已加载文件不可读、init 未标记）⇒ None。
+   不承诺的事：没有 U7 受管安装根身份——embedded 的 pet / rocq / ocaml_runtime
+   三角色都指向当前进程实际可执行容器；安装与加载路径的授权归 IR20/IR21，
+   本投影不替代它们。 *)
 type call = Coq_module of string | Findlib_file of string | Packages of string list
-type event = { call : call; returned : bool }
+type event = { call : call; returned : bool; nested : int }
 
 type observation = {
   ocaml_version : string;
@@ -21,30 +27,43 @@ type observation = {
 let events = ref []
 let remaining = ref 4096
 let overflow = ref false
+(* init_kernel 结束时的事件数：之前的事件是初始化步骤，之后的是运行期加载。 *)
+let init_end = ref None
 
-let record call returned =
+let record call returned ~nested =
   if !remaining = 0 then overflow := true
   else begin
     decr remaining;
-    events := { call; returned } :: !events
+    events := { call; returned; nested } :: !events
   end
 
-let observe_call call f x =
+(* 失败事实入账后按原 backtrace 重抛，不改变加载失败语义。 *)
+let observing call f x =
   match f x with
-  | () -> record call true
+  | () -> record call true ~nested:0
   | exception exn ->
       let bt = Printexc.get_raw_backtrace () in
-      record call false;
+      record call false ~nested:0;
       Printexc.raise_with_backtrace exn bt
 
-let load_module path = observe_call (Coq_module path) Dynlink.loadfile path
-let load_findlib_file path = observe_call (Findlib_file path) Dynlink.loadfile path
+let load_module path = observing (Coq_module path) Dynlink.loadfile path
+let load_findlib_file path = observing (Findlib_file path) Dynlink.loadfile path
 
+(* Packages 调用的子文件事件先于 Packages 事件本身入账；nested 记录本次调用
+   实际产生的直接子事件数，供 initialization_steps 还原归属。 *)
 let load_packages packages =
-  observe_call (Packages packages)
-    (Fl_dynload.load_packages ~debug:false ~loadfile:load_findlib_file) packages
+  let before = List.length !events in
+  match Fl_dynload.load_packages ~debug:false ~loadfile:load_findlib_file packages with
+  | () -> record (Packages packages) true ~nested:(List.length !events - before)
+  | exception exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      record (Packages packages) false ~nested:(List.length !events - before);
+      Printexc.raise_with_backtrace exn bt
 
 let load_plugin = Coq.Loader.plugin_handler (Some load_packages)
+
+(* init_kernel 在 Coq 初始化返回后调用一次。 *)
+let mark_init_done () = init_end := Some (List.length !events)
 
 let snapshot () =
   { ocaml_version = Sys.ocaml_version; word_size = Sys.word_size;
@@ -54,3 +73,216 @@ let snapshot () =
     public_dynamic_units =
       List.sort String.compare (Dynlink.public_dynamically_loaded_units ());
     events = List.rev !events; overflow = !overflow }
+
+module T = Ccv_protocol.Types
+module S = Ccv_protocol.Strict_json
+
+let get = function Ok value -> value | Error _ -> invalid_arg "pet_checkpoint_observe"
+
+(* 实际文件身份：sha256 + 长度（只在串行点读取；不存在/不可读 ⇒ None）。 *)
+let file_identity path =
+  match Unix.openfile path [Unix.O_RDONLY] 0 with
+  | exception Unix.Unix_error _ -> None
+  | fd ->
+      Fun.protect ~finally:(fun () -> try Unix.close fd with _ -> ())
+        (fun () ->
+           let size = (Unix.fstat fd).Unix.st_size in
+           if size < 0 || size > Sys.max_string_length then None
+           else
+             let buffer = Buffer.create 65536 in
+             let chunk = Bytes.create 65536 in
+             let rec loop () =
+               match Unix.read fd chunk 0 (Bytes.length chunk) with
+               | 0 -> ()
+               | n -> Buffer.add_subbytes buffer chunk 0 n; loop ()
+             in
+             (match loop () with
+              | () -> Some (S.sha256 (Buffer.contents buffer), Int64.of_int size)
+              | exception Unix.Unix_error _ -> None))
+
+(* 规范绝对路径（相对的 Sys.executable_name 按当前目录补全）。 *)
+let canonical path =
+  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path else path
+
+let identity_of path =
+  match file_identity path with
+  | None -> None
+  | Some (sha, size) ->
+      (match T.Digest.make sha, T.U.make size with
+       | Ok digest, Ok bytes ->
+           Some { T.ai_logical_id = canonical path; ai_sha256 = digest; ai_size = bytes }
+       | _ -> None)
+
+(* 只取 init_end 之前的事件。Packages 的 artifacts 是其 nested 个紧邻在前的
+   Findlib_file 子事件（按发生序）；Coq_module 是 module 步骤。失败的调用
+   不是「成功可重放步骤」，不进入 initialization_steps。任何所需文件身份
+   读不到 ⇒ 整个观测不完整（None）。 *)
+let init_steps events =
+  let events = Array.of_list events in
+  let count = Array.length events in
+  let rec go index ordinal acc =
+    if index = count then Some (List.rev acc)
+    else
+      match events.(index) with
+      | { call = Packages packages; returned = true; nested; _ } ->
+          let rec children k acc =
+            if k < 0 then Some (List.rev acc)
+            else
+              match events.(index - 1 - k).call with
+              | Findlib_file path ->
+                  (match identity_of path with
+                   | Some artifact -> children (k - 1) (artifact :: acc)
+                   | None -> None)
+              | _ -> None in
+          (match children (nested - 1) [] with
+           | None -> None
+           | Some artifacts ->
+               go (index + 1) (Int64.succ ordinal)
+                 (T.FindlibPackages { ordinal = get (T.U.make ordinal); packages; artifacts } :: acc))
+      | { call = Coq_module path; returned = true; _ } ->
+          (match identity_of path with
+           | None -> None
+           | Some artifact ->
+               go (index + 1) (Int64.succ ordinal) (T.CoqInitModule { ordinal = get (T.U.make ordinal); artifact } :: acc))
+      | _ -> go (index + 1) ordinal acc
+  in
+  go 0 0L []
+
+(* 运行期（init_end 之后）成功的文件加载都是动态插件：Coq_module（Dynlink.loadfile）
+   与 Findlib_file（Fl_dynload 为包解析出的文件；Packages 事件本身不是加载）。任一
+   已加载文件的身份读不到 ⇒ 观测不完整（None），消费者必须在解码前拒。 *)
+let dynamic_plugins events =
+  let rec go index loads = function
+    | [] -> Some (index, List.rev loads)
+    | { call = Coq_module path; returned = true; _ } :: rest
+    | { call = Findlib_file path; returned = true; _ } :: rest ->
+        (match identity_of path with
+         | None -> None
+         | Some artifact ->
+             go (Int64.succ index)
+               ({ T.la_ordinal = get (T.U.make index); la_role = T.LdPlugin; la_logical_name = path;
+                  la_kind = T.LkDynamic; la_resolved_path = path; la_artifact = artifact } :: loads)
+               rest)
+    | _ :: rest -> go index loads rest
+  in
+  go 3L [] events
+
+(* 只在 ordinary 串行点调用。platform 取 boot 绑定（ND01 同宿主 uname 的已核
+   平台输入）；capabilities 由调用方给当前真正接线的处理器能力。 *)
+let loaded ~boot ~capabilities () =
+  let snapshot = snapshot () in
+  match !init_end, snapshot.overflow with
+  | None, _ | _, true -> None
+  | Some init_end, false ->
+      (* mode 只接受 Native / Bytecode；其它后端不判兼容。 *)
+      let mode = match Sys.backend_type with Native -> Some T.LinkNative | Bytecode -> Some T.LinkBytecode | Other _ -> None in
+      let executable = canonical Sys.executable_name in
+      match mode with
+      | None -> None
+      | Some lao_mode -> match identity_of executable with
+      | None -> None
+      | Some artifact ->
+          let events = Array.of_list snapshot.events in
+          let init = Array.to_list (Array.sub events 0 init_end) in
+          let running = Array.to_list (Array.sub events init_end (Array.length events - init_end)) in
+          (match init_steps init, dynamic_plugins running with
+           | Some steps, Some (revision, plugins) ->
+               let system, architecture = T.boot_platform_fields boot in
+               let embedded ordinal role logical_name = {
+                 T.la_ordinal = get (T.U.make ordinal); la_role = role; la_logical_name = logical_name;
+                 la_kind = T.LkEmbedded; la_resolved_path = executable; la_artifact = artifact } in
+               (* 与 IR18 的规范序一致（先 name、再 tag_decimal 字串）：Pet 侧
+                  checkpoint_observation_matches 对 summary_registrations 做精确相等比较，
+                  IR18 投影会按此序排序，观测若用别的序就会把同一事实判成不兼容。 *)
+               let registrations =
+                 List.sort (fun (tag_a, name_a) (tag_b, name_b) ->
+                     if name_a <> name_b then compare name_a name_b
+                     else compare (string_of_int tag_a) (string_of_int tag_b))
+                   (Summary.dump ())
+                 |> List.map (fun (tag, name) -> { T.sr_tag_decimal = string_of_int tag; sr_name = name }) in
+               Some { T.lao_instance_id = T.boot_instance boot;
+                      lao_backend_epoch = T.boot_backend_epoch boot;
+                      lao_load_revision = get (T.U.make revision); lao_complete = true;
+                      lao_format_id = "ccv-rocq-state-graph";
+                      lao_format_version = get (T.U.make 1L);
+                      lao_ocaml_version = Sys.ocaml_version;
+                      lao_word_size = if Sys.word_size = 64 then T.W64 else T.W32;
+                      lao_endian = if Sys.big_endian then T.BigEndian else T.LittleEndian;
+                      lao_mode;
+                      lao_platform = { T.cp_system = system; cp_architecture = architecture };
+                      lao_loads = embedded 0L T.LdPet ("pet:" ^ executable)
+                                  :: embedded 1L T.LdRocq ("rocq:" ^ executable)
+                                  :: embedded 2L T.LdOcamlRuntime
+                                       ("ocaml-runtime:" ^ Sys.ocaml_version ^ ":" ^ executable)
+                                  :: plugins;
+                      lao_init_steps = steps; lao_summary_registrations = registrations;
+                      lao_capabilities = List.sort String.compare capabilities }
+           | _ -> None)
+
+(* NC05a（native-driver §9.5）：按 IR21 计划执行尚未完成的初始化步骤。
+   - 当前 ledger 的初始化步骤必须是计划的真实前缀（ordinal、包名、文件身份与顺序逐项
+     一致）：不重复已加载的初始化，差异即拒；
+   - 剩余步骤：每个 resolved 文件先核实际 sha256 / size；加载经同一 ledger（与
+     Coq.Init 初始化相同的 checked_load 接缝）；加载后核实际产生的文件事件与计划
+     exact（路径、顺序、返回成功）。
+   任一不符 ⇒ Error。已加载部分不能卸载：调用方保持新实例隔离，不假回滚。
+   不承诺：不核安装根 / 受管路径（归 IR20/IR21），不执行任何 proof source。 *)
+let preload (plan : T.checkpoint_preload_plan) =
+  match !init_end with
+  | None -> Error "initialization was not marked"
+  | Some init_end ->
+      let steps = Array.of_list plan.T.cpp_steps in
+      let step_at i = if i < Array.length steps then Some steps.(i) else None in
+      let ledger = Array.of_list (snapshot ()).events in
+      let resolved r = canonical r.T.rla_path, r.rla_artifact.T.ai_sha256, r.rla_artifact.ai_size in
+      let identified a = canonical a.T.ai_logical_id, a.ai_sha256, a.ai_size in
+      let prefix () =
+        match init_steps (Array.to_list (Array.sub ledger 0 init_end)) with
+        | None -> Error "current initialization is not fully identified"
+        | Some current ->
+            let mismatch = Error "current initialization is not a prefix of the sealed preload plan" in
+            let rec go i = function
+              | [] -> Ok i
+              | (T.FindlibPackages s : T.runtime_init_step) :: rest ->
+                  (match step_at i with
+                   | Some (T.PreloadFindlib (ordinal, packages, files))
+                     when ordinal = s.ordinal && packages = s.packages
+                          && List.map identified s.artifacts = List.map resolved files -> go (i + 1) rest
+                   | _ -> mismatch)
+              | T.CoqInitModule s :: rest ->
+                  (match step_at i with
+                   | Some (T.PreloadModule (ordinal, file))
+                     when ordinal = s.ordinal && identified s.artifact = resolved file -> go (i + 1) rest
+                   | _ -> mismatch) in
+            go 0 current in
+      let verify r = match identity_of r.T.rla_path with
+        | Some identity -> identity.T.ai_sha256 = r.rla_artifact.ai_sha256 && identity.ai_size = r.rla_artifact.ai_size
+        | None -> false in
+      let ordinal_ok i ordinal = T.U.get ordinal = Int64.of_int i in
+      let rec run i =
+        if i = Array.length steps then Ok ()
+        else
+          match steps.(i) with
+          | T.PreloadModule (ordinal, file) ->
+              if not (ordinal_ok i ordinal && verify file) then
+                Error "preload module step does not match its resolved file"
+              else begin
+                load_module file.T.rla_path;
+                match !events with
+                | { call = Coq_module path; returned = true; _ } :: _ when path = file.rla_path -> run (i + 1)
+                | _ -> Error "preload module load was not recorded as planned" end
+          | T.PreloadFindlib (ordinal, packages, files) ->
+              if not (ordinal_ok i ordinal && List.for_all verify files) then
+                Error "preload package step does not match its resolved files"
+              else begin
+                let before = List.length !events in
+                load_packages packages;
+                let added = List.length !events - before in
+                let expected = List.map (fun r -> Findlib_file r.T.rla_path) files @ [Packages packages] in
+                let got = List.filteri (fun k _ -> k < added) !events |> List.rev |> List.map (fun e -> e.call, e.returned) in
+                if got = List.map (fun call -> call, true) expected then run (i + 1)
+                else Error "preload package load was not recorded as planned" end
+      in
+      let ( let* ) = Result.bind in
+      let* start = prefix () in
+      run start

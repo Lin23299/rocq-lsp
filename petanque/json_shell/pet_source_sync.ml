@@ -166,12 +166,19 @@ let line_owner line_key =
   if !mixed then Mixed_owner
   else match !seen with Some ctx -> Owner ctx | None -> No_owner
 
-(* 该线最早登记的操作（operations 列表新→旧，取最后一次命中）。 *)
+(* 该线最早登记且**持有 doc** 的操作（operations 列表新→旧，取最后一次命中）。
+   线上登记更早但不持 doc 的操作（如引用恢复线的 checkpoint 激活操作：doc=None、
+   cursor=0）不能当上下文操作——否则 locate 会为它按原脚本另建未执行的 doc 并报
+   cursor 0、sync 会把恢复线当成「主线未执行」。没有任何操作持 doc 时回最早登记的
+   操作（由调用方按 doc=None 的既有口径处理）。 *)
 let context_op_for_line line_key =
-  let found = ref None in
+  let found = ref None and holding = ref None in
   Registry.iter_operations (fun op ->
-      if T.Id.get op.line = line_key then found := Some op);
-  !found
+      if T.Id.get op.line = line_key then begin
+        found := Some op;
+        if op.doc <> None then holding := Some op
+      end);
+  match !holding with Some op -> Some op | None -> !found
 
 (* carrier 按请求 context 选择：只考虑该 context 的 Mainline；多候选取最早
    登记的操作，同序不同线视为歧义并拒绝。 *)

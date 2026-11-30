@@ -7,3 +7,4 @@ val init_kernel : roots:string list -> unit
 val init_tables : boot:T.native_boot_binding -> unit
 val source_handle : T.source_request -> T.native_source_reply
 val step_reply : request:T.native_request -> T.native_request_view -> T.native_reply
+val control_handle : T.control_request -> T.control_reply

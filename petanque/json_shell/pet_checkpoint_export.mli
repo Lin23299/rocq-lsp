@@ -25,16 +25,20 @@ type prefix = private {
   steps : packed_step array;
 }
 
+(* 前沿 doc 的读域（NR05 / NB08 口径）：read_end = 下一未验证字节起点，无则最后
+   节点末端；saw_eof = 前沿 doc 已 completed。 *)
+type horizon = { read_end : int64; saw_eof : bool }
+
 (* 只在 ordinary 执行线程调用，不是 Manager 的冻结/准入证据。prefix
    持有实际状态；调用方不得跨此次同步采集长期保留。 *)
 val capture :
   binding:T.op_binding -> line:T.Id.t -> revision:int64 -> frontier:T.Id.t ->
   root_cap:int64 -> (prefix, failure) result
 
-(* 同一次采集读取各已 ACK 节点执行时记录的 AST 符号；不重新执行。 *)
+(* 同一次采集读取各已 ACK 节点执行时记录的 AST 符号与前沿读域；不重新执行。 *)
 val capture_with_symbols :
   binding:T.op_binding -> line:T.Id.t -> revision:int64 -> frontier:T.Id.t ->
-  root_cap:int64 -> (prefix * Lang.Ast.Info.t list option array, failure) result
+  root_cap:int64 -> (prefix * Lang.Ast.Info.t list option array * horizon, failure) result
 
 (* byte_cap 限制目标 buffer；should_stop 在普通执行线程检查取消/绝对期限，
    不保证 Marshal 中可中断。只有 [0, used) 是本地包；没有 wire loader。 *)

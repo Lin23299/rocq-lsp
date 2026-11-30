@@ -56,6 +56,9 @@ type prefix = {
   steps : packed_step array;
 }
 
+(* 前沿 doc 的读域：read_end = 下一未验证字节（保守高水位），saw_eof = 已到 EOF。 *)
+type horizon = { read_end : int64; saw_eof : bool }
+
 let ( let* ) = Result.bind
 let require b failure = if b then Ok () else Error failure
 
@@ -79,10 +82,12 @@ let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
          | Some op -> Ok (op, seq, stop) | None -> Error Unavailable)
     | None -> Error Unavailable in
   let context, scope, environment = T.op_binding_line_owner binding in
+  (* 发起采集的 export 操作自身按构造处于 Executing，不计入在途；同 scope 的其它
+     操作若有未 ACK 步 / 中断快照 / 在途执行 / 退役中 ⇒ 忙，不猜前沿。 *)
   let busy = ref false in
   Registry.iter_operations (fun (candidate : Registry.operation) ->
       let _, owner, _ = T.op_binding_line_owner candidate.binding in
-      if owner = scope
+      if owner = scope && not (T.op_binding_equal candidate.binding binding)
          && (candidate.pending <> None || candidate.interrupt_snapshot <> None
              || candidate.state = Registry.Executing || candidate.state = Registry.WaitAck
              || candidate.state = Registry.Retiring)
@@ -97,6 +102,8 @@ let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
        && op.source = T.op_binding_source binding && Stdlib.Option.is_none op.root_state) Unavailable in
   (* 初始化根也计入 root cap。 *)
   let* () = require (seq > 0L && seq < root_cap && seq <= 65536L) Limit in
+  (* 读域以「所选前沿」的 cursor 为准：walk 逆行会改写 stop。 *)
+  let frontier_stop = stop in
   let* doc = match op.doc with Some doc -> Ok doc | None -> Error Unavailable in
   let* (raw, digest) = match Registry.find_source (T.Id.get op.source) with
     | Some { data = Registry.Sealed raw; expected_digest; _ } -> Ok (raw, expected_digest)
@@ -110,9 +117,12 @@ let capture_locked ~binding ~line ~revision ~frontier ~root_cap =
       let* () = require (stop = 0L && Stdlib.Option.is_none next
         && Hashtbl.find_opt Registry.root_nodes (T.Id.get node) = Some line) Unavailable in
       let steps, infos = List.split acc in
+      let horizon = Pet_source_prefix.horizon_of doc (Int64.to_int frontier_stop) in
       Ok ({ root = T.Id.get node; root_state = doc.root; source = T.Id.get op.source;
             source_digest = digest; source_bytes = size; steps = Array.of_list steps },
-          Array.of_list infos)
+          Array.of_list infos,
+          { read_end = Int64.of_int horizon.Pet_source_prefix.read_end;
+            saw_eof = horizon.Pet_source_prefix.saw_eof })
     else
       match Hashtbl.find_opt edges seq, Hashtbl.find_opt Registry.step_nodes (T.Id.get node) with
       | Some edge, Some (b, s, e)
@@ -141,7 +151,8 @@ let capture_with_symbols ~binding ~line ~revision ~frontier ~root_cap =
   Registry.with_tables (fun () -> capture_locked ~binding ~line ~revision ~frontier ~root_cap)
 
 let capture ~binding ~line ~revision ~frontier ~root_cap =
-  Result.map fst (capture_with_symbols ~binding ~line ~revision ~frontier ~root_cap)
+  Result.map (fun (prefix, _, _) -> prefix)
+    (capture_with_symbols ~binding ~line ~revision ~frontier ~root_cap)
 
 (* 只在 ordinary 串行点调用；不持账本锁运行 Marshal。整图一次编码，
    保留根与各步之间的 OCaml 共享，不含 doc/env/Registry。此私有格式

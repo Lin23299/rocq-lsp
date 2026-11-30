@@ -196,7 +196,11 @@ let release_lines () =
     (fun key ->
        let referenced = ref false in
        Registry.iter_operations (fun op -> if T.Id.get op.line = key then referenced := true);
-       if not !referenced then Registry.remove_line (id_value key))
+       if not !referenced then begin
+         (* 恢复线的 NR07 历史索引与线同寿命（强引用 state / toc / 源描述符）。 *)
+         Pet_checkpoint_history.remove ~line:(id_value key);
+         Registry.remove_line (id_value key)
+       end)
     line_keys
 
 (* —— 公共入口 —— *)

@@ -737,18 +737,9 @@ let admit_new header binding request =
           `Rejected (reject T.invalid_input)
         else `Admitted
 
-(* 单实例单 context：取第一条 Mainline 线及其 operation（须在 with_tables 内）。 *)
-let locate_context_line () =
-  let chosen = ref None in
-  Registry.iter_lines (fun key state ->
-      if !chosen = None && state.kind = Registry.Mainline then chosen := Some (key, state));
-  match !chosen with
-  | None -> None
-  | Some (line_key, line_state) ->
-      let op_ref = ref None in
-      Registry.iter_operations (fun op ->
-          if !op_ref = None && T.Id.get op.line = line_key then op_ref := Some op);
-      Option.map (fun op -> (line_key, line_state, op)) !op_ref
+(* 单实例单 context：唯一「有操作持有 doc 的 Mainline 线」及其最早操作（须在
+   with_tables 内）。恢复线在续接前没有 doc 持有者，不是候选；歧义不任选。 *)
+let locate_context_line () = Registry.mainline_doc_holder ()
 
 (* —— NN01 冷定位（rmcp-24 §7，须在 with_tables 内调用）——
    无任何 BeginLine 线时：用绑定的 file/relative_file + 已封存 B.source 字节 +
@@ -887,6 +878,15 @@ let covering_node (doc : Fleche.Doc.t) line character =
     doc.Fleche.Doc.nodes
 
 let step_reply ~request request_view =
+  (* 实例毒化（NC07 回不到 bootstrap 等）：当前 Rocq 状态不可信 ⇒ 拒新工作，只允许对
+     既有操作查态 / 结束 / 落定。隔离与核停由 M2 决定。 *)
+  let reconciliation_only = match request_view with
+    | T.OperationStatusRequest _ | T.FinishOperationRequest _ | T.SettleInterruptRequest _
+    | T.RetireThroughRequest _ -> true
+    | _ -> false in
+  if Registry.is_poisoned () && not reconciliation_only then
+    T.make_protocol_error (T.native_request_header request) T.invalid_state T.not_admitted T.fact_unknown
+  else
   match request_view with
   | T.BeginLineRequest
       (header, binding, line, expected_revision, script_source, append) ->
@@ -926,6 +926,7 @@ let step_reply ~request request_view =
                     let admission =
                       match Registry.find_line line with
                       | None when expected <> 0L -> `Stale
+                      | None when Registry.restored_line_reserved line -> `Restored
                       | None -> `New
                       | Some line_state when line_state.revision <> expected -> `Stale
                       | Some line_state ->
@@ -937,6 +938,9 @@ let step_reply ~request request_view =
                     in
                     match admission with
                     | `Stale -> reject T.StaleRevision
+                    | `Restored ->
+                        (* 恢复线：尚未激活或已被真释放 ⇒ 同 id 不得静默从 init 建新线。 *)
+                        reject T.invalid_state
                     | `Conflict ->
                         T.make_protocol_error header T.BindingConflict
                           T.ExistingOperation T.fact_unknown
@@ -1523,7 +1527,9 @@ let init_kernel ~roots =
    | Ok () -> ()
    | Error error ->
        fail "nativeface: Pet initialization failed: %s"
-         (Petanque.Agent.Error.to_string error.payload))
+         (Petanque.Agent.Error.to_string error.payload));
+  (* NC01：此处之后的事件是运行期加载，不再是 initialization_steps。 *)
+  Checkpoint_observe.mark_init_done ()
 
 let main () =
   init_kernel ~roots:[Sys.getcwd ()];

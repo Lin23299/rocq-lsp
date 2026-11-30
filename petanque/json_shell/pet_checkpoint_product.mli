@@ -30,6 +30,19 @@ type pair = private {
 val matches_origin : pair -> boot:T.native_boot_binding -> budget:T.native_budget ->
   args:T.args_checkpoint_export_encode -> bool
 
+(* NC02 的 wire 路由派生：从 PS34 selection 的组与线绑定派生 history 行并逐项核实
+   （组 / 路径 / 线绑定 / 线表版本 / 当前 ACK 前沿 / 逆行的每个节点 / 节点数 = 边界数 /
+   执行源）。任一不符返回错误，调用方保留原状态。 *)
+val history_of :
+  boot:T.native_boot_binding -> binding:T.op_binding -> group:T.checkpoint_group ->
+  group_id:T.Id.t -> root_cap:int64 -> (history, error) result
+
+(* IR19 的原生消费者：compat 文档须与当前实例的完整 NC01 观测逐字段一致
+   （观测不完整、实例 / epoch 不符或任一字段不同 ⇒ Incompatible）。 *)
+val observe_current :
+  T.native_boot_binding -> (unit -> T.loaded_artifact_observation option) ->
+  T.checkpoint_compatibility -> (T.loaded_artifact_observation, error) result
+
 (* 生产适配器先核真实停稳/借用、IR18 当前性及已登记预算；仅将可信控制材料
    传入。调用方还须核组的 alias 闭包为空、逻辑文件/target 和读域来自同一
    冻结历史，且合同同意首个实执行 Entry 是图根。输出是不可变字节和逐对象

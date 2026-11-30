@@ -119,6 +119,14 @@ let drop_nodes_after ~line ~source ~limit =
       ((match Hashtbl.find_opt node_records key with Some xs -> xs | None -> []))
   in
   Hashtbl.replace node_records key kept
+(* 恢复线 id 预留表：import 发布（Prepared）即预留；线被真释放后条目保留为墓碑。
+   BeginLine 对预留 / 墓碑 id 不得走「新线」分支——否则同 id 会静默从 init 建一条
+   新线，而调用方以为在恢复前沿上续证。 *)
+let reserved_lines : (string, unit) Hashtbl.t = Hashtbl.create 7
+(* 实例毒化：NC07 回不到 bootstrap 等使当前 Rocq 状态不可信的失败后置位；此后拒新
+   工作，只允许对既有操作查态 / 结束 / 落定。隔离与核停由 M2 决定，这里只保证不
+   在不可信状态上继续执行。 *)
+let poisoned = ref false
 let seed_cold_context context = Hashtbl.replace cold_contexts (T.Id.get context) ()
 let initial_context_revision context ~line_revision =
   if Hashtbl.mem cold_contexts (T.Id.get context) then 1L else line_revision
@@ -142,6 +150,7 @@ let init () =
   Hashtbl.reset consumed_spans;
   Hashtbl.reset step_nodes; Hashtbl.reset root_nodes;
   Hashtbl.reset node_records;
+  Hashtbl.reset reserved_lines; poisoned := false;
   operations := [];
   highest_seen := 0L;
   retired_through := 0L;
@@ -176,6 +185,11 @@ let find_operation_by_id operation_id =
     !operations
   |> Option.map snd
 
+let reserve_restored_line line_id = Hashtbl.replace reserved_lines (T.Id.get line_id) ()
+let restored_line_reserved line_id = Hashtbl.mem reserved_lines (T.Id.get line_id)
+let poison () = poisoned := true
+let is_poisoned () = !poisoned
+
 (* 线表（须在 with_tables 内调用）。 *)
 let register_line line_id ~revision ~frontier ~frontier_state ~group ~kind =
   (match kind,frontier_state with Mainline,None -> Hashtbl.replace root_nodes (T.Id.get frontier) line_id | _ -> ());
@@ -186,6 +200,29 @@ let find_line line_id = Hashtbl.find_opt lines (T.Id.get line_id)
 
 let iter_lines f =
   Hashtbl.iter (fun key state -> f key state) lines
+
+(* 单实例单 context 近似的唯一查找（须在 with_tables 内）：候选 = 有操作持有 doc 的
+   Mainline 线。恢复线在续接操作建立 doc 之前没有 doc 持有者，不是候选；候选数 ≠ 1
+   ⇒ None（歧义不任选）。返回该线上**最早登记且持有 doc** 的操作（迭代新→旧，取最后
+   命中；只看 doc <> None 的操作）。线上登记更早但不持 doc 的操作（如引用恢复线的
+   激活操作：doc=None、cursor=0）不能当上下文操作——否则 locate 会为它按原脚本另建
+   一份未执行的 doc 并报 cursor 0，sync 会把恢复线当成「主线未执行」。 *)
+let mainline_doc_holder () =
+  let candidates = ref [] in
+  iter_lines (fun key state ->
+      if state.kind = Mainline then begin
+        let holder = ref false in
+        iter_operations (fun op -> if T.Id.get op.line = key && op.doc <> None then holder := true);
+        if !holder then candidates := (key, state) :: !candidates
+      end);
+  match !candidates with
+  | [(key, state)] ->
+      let earliest = ref None in
+      iter_operations (fun op ->
+          if T.Id.get op.line = key && op.doc <> None then earliest := Some op);
+      (match !earliest with Some op -> Some (key, state, op) | None -> None)
+  | _ -> None
+
 
 (* budget 存完整 T.native_budget：同内容（budget_equal）幂等，异内容冲突。 *)
 let add_budget (budget : T.native_budget) =

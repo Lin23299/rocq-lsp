@@ -38,17 +38,20 @@ let check_nodes (nodes : T.checkpoint_node_meta list) =
   in
   go 0 nodes
 
-(* —— 节点字节区间：start<end≤cursor≤read_end；saw_eof ⇒ end=read_end。 —— *)
+(* —— 节点字节区间：实执行节点 start<end≤cursor≤read_end；零步 Entry（index 0、parent
+   not_applicable，即 PS11 零步根 / 真实原生入口）允许 start=end（无命令跨度，不填假
+   区间）；saw_eof ⇒ end=read_end。 —— *)
 let check_ranges (nodes : T.checkpoint_node_meta list) =
   let rec go index = function
     | [] -> Ok ()
     | (meta : T.checkpoint_node_meta) :: rest ->
         let start = T.U.get meta.cnm_start and end_ = T.U.get meta.cnm_end
         and cursor = T.U.get meta.cnm_cursor and read_end = T.U.get meta.cnm_read_end in
-        if not (start < end_ && end_ <= cursor && cursor <= read_end) then
+        let span_ok = start < end_ || (index = 0 && meta.cnm_parent = T.KNotApplicable && start = end_) in
+        if not (span_ok && end_ <= cursor && cursor <= read_end) then
           Error
             (Format.asprintf
-               "nodes.%d 字节区间不满足 start<end<=cursor<=read_end (%Ld/%Ld/%Ld/%Ld)"
+               "nodes.%d 字节区间不满足 (start<end 或 零步 Entry start=end)<=cursor<=read_end (%Ld/%Ld/%Ld/%Ld)"
                index start end_ cursor read_end)
         else if meta.cnm_saw_eof && end_ <> read_end then
           Error
