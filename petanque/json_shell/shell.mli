@@ -16,6 +16,16 @@ val init_agent :
   -> roots:string list
   -> unit Agent.R.t
 
+(* native checkpoint 在 Coq 初始化前安装真实加载观察接缝。 *)
+val init_agent_with_loaders :
+     load_module:(string -> unit)
+  -> load_plugin:(Mltop.PluginSpec.t -> unit)
+  -> token:Coq.Limits.Token.t
+  -> debug:bool
+  -> record_comments:bool
+  -> roots:string list
+  -> unit Agent.R.t
+
 (** [set_workspace ~root] Sets project and workspace settings from [root].
     [root] needs to be in URI format. If called repeteadly, overrides the
     previous call. *)
@@ -43,6 +53,12 @@ val step_doc :
      token:Coq.Limits.Token.t -> doc:Fleche.Doc.t -> cursor:int ->
      Fleche.Doc.t *
      [ `Step of int * Coq.State.t | `Eof | `Error of [ `Parse | `Execute ] | `Unknown
+      | `Interrupted of [ `Parse | `Execute ] ]
+
+val step_doc_with_node :
+     token:Coq.Limits.Token.t -> doc:Fleche.Doc.t -> cursor:int ->
+     Fleche.Doc.t *
+     [ `Step of int * Fleche.Doc.Node.t | `Eof | `Error of [ `Parse | `Execute ] | `Unknown
      | `Interrupted of [ `Parse | `Execute ] ]
 
 (** [snapshot_doc doc] 步前快照：共享不可变结构，纯记录（传回同一 doc）。 *)
