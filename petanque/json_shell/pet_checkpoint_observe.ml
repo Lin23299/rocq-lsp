@@ -331,7 +331,13 @@ let preload (plan : T.checkpoint_preload_plan) =
       let verify r = match identity_of r.T.rla_path with
         | Some identity -> identity.T.ai_sha256 = r.rla_artifact.ai_sha256 && identity.ai_size = r.rla_artifact.ai_size
         | None -> false in
-      let ordinal_ok i ordinal = T.U.get ordinal = Int64.of_int i in
+      (* 计划步骤的 ordinal 是观测里的步骤序号（A 段从 0 起；C 段从「初始化 + 根步骤数」起，B 不在计划里），
+         所以只要求严格递增、且在已匹配的初始化前缀之后，不再要求等于计划下标。 *)
+      let step_ordinal = function
+        | T.PreloadModule (ordinal, _) | T.PreloadFindlib (ordinal, _, _) -> T.U.get ordinal in
+      let ordinal_ok i ordinal =
+        let previous = if i = 0 then -1L else step_ordinal steps.(i - 1) in
+        T.U.get ordinal > previous in
       let rec run i =
         if i = Array.length steps then Ok ()
         else
