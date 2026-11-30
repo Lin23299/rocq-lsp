@@ -62,9 +62,16 @@ type horizon = { read_end : int64; saw_eof : bool }
 let ( let* ) = Result.bind
 let require b failure = if b then Ok () else Error failure
 
+(* doc.nodes 以最新节点在前；头部可能有初始化反馈节点（doc_init 的警告，ast = None，
+   不是已执行步，fcil 无 serlib 时就有 7 条）。只按带 AST 的节点计步：前沿必须是
+   最近 count 个已执行步之一，反馈节点既不占位也不打断计数。 *)
 let rec member_within count node = function
+  | [] -> false
   | head :: tail when count > 0L ->
-      head == node || member_within (Int64.pred count) node tail
+      if head == node then true
+      else match Fleche.Doc.Node.ast head with
+        | Some _ -> member_within (Int64.pred count) node tail
+        | None -> member_within count node tail
   | _ -> false
 
 (* 从已 ACK 的真实前沿逆行；每一条边同时核 B1 索引、原操作及 Fleche
