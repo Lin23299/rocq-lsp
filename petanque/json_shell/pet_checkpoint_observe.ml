@@ -260,36 +260,45 @@ let loaded ~boot ~capabilities () =
           let running = Array.to_list (Array.sub events init_end (Array.length events - init_end)) in
           (match init_steps init, dynamic_plugins running with
            | Some steps, Some (revision, plugins) ->
+             (* 括号不能省：不带括号时外层的 `| _ -> None` 会被吞进这个内层 match（Warning 8/11），
+                (Some steps, None) 就从「观测不完整 ⇒ None」变成 Match_failure。 *)
+             (match steps_after_root () with
+             | None -> (* 账与根边界不一致 / 文件身份读不到：观测不完整，不是空列表。 *) None
+             | Some post_root ->
                let system, architecture = T.boot_platform_fields boot in
-               let embedded ordinal role logical_name = {
-                 T.la_ordinal = get (T.U.make ordinal); la_role = role; la_logical_name = logical_name;
-                 la_kind = T.LkEmbedded; la_resolved_path = executable; la_artifact = artifact } in
-               (* 与 IR18 的规范序一致（先 name、再 tag_decimal 字串）：Pet 侧
-                  checkpoint_observation_matches 对 summary_registrations 做精确相等比较，
-                  IR18 投影会按此序排序，观测若用别的序就会把同一事实判成不兼容。 *)
-               let registrations =
-                 List.sort (fun (tag_a, name_a) (tag_b, name_b) ->
-                     if name_a <> name_b then compare name_a name_b
-                     else compare (string_of_int tag_a) (string_of_int tag_b))
-                   (Summary.dump ())
-                 |> List.map (fun (tag, name) -> { T.sr_tag_decimal = string_of_int tag; sr_name = name }) in
-               Some { T.lao_instance_id = T.boot_instance boot;
-                      lao_backend_epoch = T.boot_backend_epoch boot;
-                      lao_load_revision = get (T.U.make revision); lao_complete = true;
-                      lao_format_id = "ccv-rocq-state-graph";
-                      lao_format_version = get (T.U.make 1L);
-                      lao_ocaml_version = Sys.ocaml_version;
-                      lao_word_size = if Sys.word_size = 64 then T.W64 else T.W32;
-                      lao_endian = if Sys.big_endian then T.BigEndian else T.LittleEndian;
-                      lao_mode;
-                      lao_platform = { T.cp_system = system; cp_architecture = architecture };
-                      lao_loads = embedded 0L T.LdPet ("pet:" ^ executable)
-                                  :: embedded 1L T.LdRocq ("rocq:" ^ executable)
-                                  :: embedded 2L T.LdOcamlRuntime
-                                       ("ocaml-runtime:" ^ Sys.ocaml_version ^ ":" ^ executable)
-                                  :: plugins;
+                 let embedded ordinal role logical_name = {
+                   T.la_ordinal = get (T.U.make ordinal); la_role = role; la_logical_name = logical_name;
+                   la_kind = T.LkEmbedded; la_resolved_path = executable; la_artifact = artifact } in
+                 (* 与 IR18 的规范序一致（先 name、再 tag_decimal 字串）：Pet 侧
+                    checkpoint_observation_matches 对 summary_registrations 做精确相等比较，
+                    IR18 投影会按此序排序，观测若用别的序就会把同一事实判成不兼容。 *)
+                 let registrations =
+                   List.sort (fun (tag_a, name_a) (tag_b, name_b) ->
+                       if name_a <> name_b then compare name_a name_b
+                       else compare (string_of_int tag_a) (string_of_int tag_b))
+                     (Summary.dump ())
+                   |> List.map (fun (tag, name) -> { T.sr_tag_decimal = string_of_int tag; sr_name = name }) in
+                 Some { T.lao_instance_id = T.boot_instance boot;
+                        lao_backend_epoch = T.boot_backend_epoch boot;
+                        lao_load_revision = get (T.U.make revision); lao_complete = true;
+                        lao_format_id = "ccv-rocq-state-graph";
+                        lao_format_version = get (T.U.make 1L);
+                        lao_ocaml_version = Sys.ocaml_version;
+                        lao_word_size = if Sys.word_size = 64 then T.W64 else T.W32;
+                        lao_endian = if Sys.big_endian then T.BigEndian else T.LittleEndian;
+                        lao_mode;
+                        lao_platform = { T.cp_system = system; cp_architecture = architecture };
+                        lao_loads = embedded 0L T.LdPet ("pet:" ^ executable)
+                                    :: embedded 1L T.LdRocq ("rocq:" ^ executable)
+                                    :: embedded 2L T.LdOcamlRuntime
+                                         ("ocaml-runtime:" ^ Sys.ocaml_version ^ ":" ^ executable)
+                                    :: plugins;
                       lao_init_steps = steps; lao_summary_registrations = registrations;
-                      lao_capabilities = List.sort String.compare capabilities }
+                      lao_capabilities = List.sort String.compare capabilities;
+                      (* NC01 合同修订：根边界（Dynamic ordinal 上界，建根时记下的事实）与根边界之后的
+                         加载步骤（声明包名 + 实际文件；B 类不在其中）。 *)
+                      lao_root_loads = get (T.U.make (root_loads_bound ()));
+                      lao_post_root_steps = post_root })
            | _ -> None)
 
 (* NC05a（native-driver §9.5）：按 IR21 计划执行尚未完成的初始化步骤。

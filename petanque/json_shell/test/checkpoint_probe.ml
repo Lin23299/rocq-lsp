@@ -993,6 +993,11 @@ let root_boundary_child () =
   require "S5 child: post-root ordinals are consecutive and start after the root steps"
     (List.mapi (fun k o -> Int64.sub o base = Int64.of_int k) ordinals |> List.for_all Fun.id
      && base >= Int64.of_int (List.length names));
+  (* NC01 新字段：root_loads = 边界；post_root_steps = 同一账的步骤（与 steps_after_root 逐项相等）。 *)
+  let boot_binding = get "boot" (T.decode_native_boot_binding S.message_limits (boot ())) in
+  let observed = match loaded ~boot:boot_binding () with Some o -> o | None -> failwith "S5 child: NC01 incomplete" in
+  require "S5 child: NC01 root_loads is the recorded boundary" (T.U.get observed.lao_root_loads = bound0);
+  require "S5 child: NC01 post_root_steps equal the ledger steps" (observed.lao_post_root_steps = steps);
   Printf.printf "fresh process %d: S5 post-init steps: %s\n%!" (Unix.getpid ())
     (String.concat "; " (List.map (fun (n, c) -> Printf.sprintf "%s (%d file(s))" n c) names));
   ignore (make "Lemma ck_second : True.\nProof.\nexact I.\nQed.\n" "second");
