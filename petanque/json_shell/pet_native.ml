@@ -11,6 +11,31 @@ let id value = get (T.Id.make value)
 let uint value = get (T.U.make value)
 let digest value = get (T.Digest.make value)
 
+(* CCV：workspace 初始化失败时 Fleche.Doc.create 只把 completed 置为 Failed，异常原文留在
+   init 节点的诊断里；协议侧的 LocateInitFailed / 首句 Error 没有文本槽（diagnostic 引用为
+   unknown），所以原文先落 stderr（Manager 收进 journal），固定前缀便于检索。anomaly 位取
+   Fleche 的异常类别，不从文本猜。返回同一文本供调用方决定是否再用。 *)
+let report_init_failure ~what ~uri (doc : Fleche.Doc.t) =
+  let reasons =
+    List.filter_map
+      (fun (d : Coq.Pp_t.t Lang.Diagnostic.t) ->
+        if Lang.Diagnostic.is_error d then
+          Some (Format.asprintf "%a" Coq.Pp_t.pp_with d.Lang.Diagnostic.message)
+        else None)
+      (Fleche.Doc.diags doc)
+  in
+  let anomaly =
+    List.exists (fun n -> n.Fleche.Doc.Node.anomaly) doc.Fleche.Doc.nodes
+  in
+  let text =
+    if reasons = [] then "<no error diagnostic>"
+    else String.concat " | " reasons
+  in
+  prerr_endline
+    (Format.asprintf "ccv-pet: %s init failed anomaly=%b uri=%s: %s" what anomaly
+       (Lang.LUri.File.to_string_file uri) text);
+  text
+
 let fd_of_int (fd : int) : Unix.file_descr = Obj.magic fd
 
 let read_exact fd bytes =
@@ -600,7 +625,13 @@ let pull_one header (op : Registry.operation) =
         (* 续接 / fork 线：从前沿节点的真实 state 起算（parent = 前沿节点的回执与
            实际执行起点一致）；新线从 workspace init 起算。 *)
         (match root with
-         | None -> Shell.make_doc ~token ~uri ~raw
+         | None ->
+             let doc = Shell.make_doc ~token ~uri ~raw in
+             (match doc.Fleche.Doc.completed with
+              | Fleche.Doc.Completion.Failed _ ->
+                  ignore (report_init_failure ~what:"line" ~uri doc)
+              | _ -> ());
+             doc
          | Some root -> Shell.make_doc_at ~uri ~raw ~root)
   in
   (* 步前快照（spec §1.2）：中断真实发生时作为恢复父快照。 *)
@@ -822,7 +853,8 @@ let cold_locate header binding request file relative_file target logical_target 
                 let doc = Shell.make_doc ~token:(Coq.Limits.create_atomic ()) ~uri ~raw in
                 match doc.Fleche.Doc.completed with
                 | Fleche.Doc.Completion.Failed _ ->
-                    (* C-DOC Failed：初始化失败终态，不冒充可定位。 *)
+                    (* C-DOC Failed：初始化失败终态，不冒充可定位；原文先落 stderr。 *)
+                    ignore (report_init_failure ~what:"cold locate" ~uri doc);
                     let context_id, _, _ = T.op_binding_line_owner binding in
                     let line_key = mint_cold_line context_id in
                     let line_id = id line_key in
