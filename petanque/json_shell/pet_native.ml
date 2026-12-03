@@ -11,6 +11,21 @@ let id value = get (T.Id.make value)
 let uint value = get (T.U.make value)
 let digest value = get (T.Digest.make value)
 
+(* CCV：诊断原文有界——一条 Coq 异常可能携带整段消息，stderr 只保留首条、上限 4096
+   字节；超限按 UTF-8 边界截断并标记，不切坏多字节字符。A1 的 init 原文与执行期
+   step 错误共用这同一条上限（零协议改动，Manager 把 stderr 收进 journal）。 *)
+let bounded_diagnostic text =
+  let cap = 4096 in
+  if String.length text <= cap then text
+  else
+    let rec boundary n =
+      if n = 0 then 0
+      else if (Char.code text.[n - 1] land 0xc0) = 0x80 then boundary (n - 1)
+      else n
+    in
+    let keep = boundary (cap - 3) in
+    String.sub text 0 keep ^ "..."
+
 (* CCV：workspace 初始化失败时 Fleche.Doc.create 只把 completed 置为 Failed，异常原文留在
    init 节点的诊断里；协议侧的 LocateInitFailed / 首句 Error 没有文本槽（diagnostic 引用为
    unknown），所以原文先落 stderr（Manager 收进 journal），固定前缀便于检索。anomaly 位取
@@ -28,8 +43,9 @@ let report_init_failure ~what ~uri (doc : Fleche.Doc.t) =
     List.exists (fun n -> n.Fleche.Doc.Node.anomaly) doc.Fleche.Doc.nodes
   in
   let text =
-    if reasons = [] then "<no error diagnostic>"
-    else String.concat " | " reasons
+    bounded_diagnostic
+      (if reasons = [] then "<no error diagnostic>"
+       else String.concat " | " reasons)
   in
   prerr_endline
     (Format.asprintf "ccv-pet: %s init failed anomaly=%b uri=%s: %s" what anomaly
@@ -647,6 +663,29 @@ let pull_one header (op : Registry.operation) =
   | `Eof -> finish (T.make_eof op.binding seq ~acked_through:(uint op.acked_through)
                        ~cursor:(uint op.cursor))
   | `Error stage ->
+      (* 执行期 Coq 错误：协议侧 diagnostic 仍是 FUnknown，agent 只看到 COQ_ERROR。
+         把首条错误诊断原文与位置落 stderr（Manager 收进 journal），零协议改动；
+         原文有界，见 bounded_diagnostic。 *)
+      let stage_text = match stage with `Parse -> "parse" | `Execute -> "execute" in
+      (match List.find_opt
+               (fun (n : Fleche.Doc.Node.t) ->
+                  (Fleche.Doc.Node.range n).end_.offset > Int64.to_int op.cursor
+                  && List.exists Lang.Diagnostic.is_error (Fleche.Doc.Node.diags n))
+               doc.Fleche.Doc.nodes with
+       | Some node ->
+           (match List.find_opt Lang.Diagnostic.is_error (Fleche.Doc.Node.diags node) with
+            | Some (d : Coq.Pp_t.t Lang.Diagnostic.t) ->
+                let range = d.Lang.Diagnostic.range in
+                prerr_endline
+                  (Format.asprintf
+                     "ccv-pet: step failed op=%s stage=%s line=%d character=%d: %s"
+                     (T.Id.get (T.op_binding_operation op.binding)) stage_text
+                     range.start.line range.start.character
+                     (bounded_diagnostic
+                        (Format.asprintf "%a" Coq.Pp_t.pp_with
+                           d.Lang.Diagnostic.message)))
+            | None -> ())
+       | None -> ());
       (* 错误终态结束一个组事务：探索线带推进后的组快照（Rust
          validate_terminal_receipt 对 Parse/Execute 错误核 advanced_group）；主线
          无组 ⇒ None。 *)
